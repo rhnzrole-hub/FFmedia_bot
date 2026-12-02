@@ -896,6 +896,14 @@ async def media_handler(client: Client, message: Message):
                 logger.error(f"Error updating video subtitle merger menu: {e}")
         return
 
+    if user_id in USER_ACTIVE_TASKS:
+        await message.reply_text(
+            "⚠️ **You already have an active task running!**\n"
+            "Please wait for it to finish or cancel it first.",
+            quote=True,
+        )
+        return
+
     media_type, _ = detect_media(message)
 
     if media_type == "audio":
@@ -1065,6 +1073,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
             except Exception:
                 pass
         await query.answer("Menu and media closed.")
+        return
+
+    # Block starting or configuring another task while one is already running
+    if user and user.id in USER_ACTIVE_TASKS:
+        await query.answer(
+            "⚠️ You already have an active task running! Please wait or cancel it first.",
+            show_alert=True,
+        )
         return
 
     # --- AUDIO MENU IN-PLACE ACTIONS ---
@@ -1244,6 +1260,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             base_name = os.path.splitext(tracks[0].get("file_name", "audio"))[0]
             clean_base = re.sub(r'[\/:*?"<>|]', '_', base_name)
             output_filename = f"{clean_base}_merged{out_ext}"
+            upload_filename = f"{base_name}{out_ext}"
             output_file = os.path.join(temp_dir, output_filename)
 
             total_expected_duration = sum(tr.get("duration", 0) for tr in tracks)
@@ -1296,7 +1313,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
             caption = (
                 f"🔀 **Audio Merge Completed!** ({len(tracks)} Tracks)\n\n"
-                f"• **File Name:** `{output_filename}`\n"
+                f"• **File Name:** `{upload_filename}`\n"
                 f"• **Duration:** `{format_duration(out_duration)}`\n"
                 f"• **Size:** `{humanbytes(out_size)}`"
             )
@@ -1307,7 +1324,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     chat_id=query.message.chat.id,
                     document=output_file,
                     caption=caption,
-                    file_name=output_filename,
+                    file_name=upload_filename,
                     thumb=user_thumb,
                     force_document=True,
                     progress=tracker_up,
@@ -1318,7 +1335,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     audio=output_file,
                     caption=caption,
                     duration=out_duration,
-                    file_name=output_filename,
+                    file_name=upload_filename,
                     thumb=user_thumb,
                     progress=tracker_up,
                 )
@@ -1436,6 +1453,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             out_duration = get_media_duration(cleaned_file) or info.get("duration", 0)
 
             user_thumb = get_user_thumbnail(query.from_user.id) if query.from_user else None
+            orig_file_name = info.get("file_name", "audio.mp3")
 
             user_settings = get_user_settings(query.from_user.id if query.from_user else 0)
             if user_settings.get("upload_audio") == "file":
@@ -1443,6 +1461,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     chat_id=query.message.chat.id,
                     document=cleaned_file,
                     caption=caption,
+                    file_name=orig_file_name,
                     thumb=user_thumb,
                     force_document=True,
                     progress=tracker_up,
@@ -1452,6 +1471,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     chat_id=query.message.chat.id,
                     audio=cleaned_file,
                     caption=caption,
+                    file_name=orig_file_name,
                     title="",
                     performer=orig_performer,
                     duration=out_duration,
@@ -1572,10 +1592,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 return
 
             analysis_text = format_ffprobe_audio_info(probe_data, fallback_name=orig_file_name)
-            await query.message.edit_text(
-                text=analysis_text,
-                reply_markup=get_back_to_audio_keyboard(),
-            )
+            await query.message.edit_text(text=analysis_text)
 
         except StopTransmission:
             logger.info(f"FFprobe task {task_id} was stopped by user.")
@@ -2745,10 +2762,12 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     is_upload=True,
                 )
 
+                upload_filename = f"{base_name}{ext}" if ctype in ("video", "audio") else out_filename
+
                 caption = (
                     f"📤 **Extracted Stream #{s_idx}** ({item_num}/{total_extract})\n\n"
                     f"• **Type:** `{ctype.capitalize()}` (`{cname}`)\n"
-                    f"• **File:** `{out_filename}`\n"
+                    f"• **File:** `{upload_filename}`\n"
                     f"• **Size:** `{humanbytes(out_size)}`"
                 )
                 if title:
@@ -2765,7 +2784,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     client=client,
                     chat_id=query.message.chat.id,
                     file_path=out_path,
-                    file_name=out_filename,
+                    file_name=upload_filename,
                     media_type=ctype,
                     caption=caption,
                     thumb=user_thumb,
@@ -3047,9 +3066,10 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 is_upload=True,
             )
 
+            upload_filename = f"{base_name}{orig_ext}"
             caption = (
                 f"🎵 **Audio Tracks Merged Successfully!**\n\n"
-                f"• **File:** `{output_filename}`\n"
+                f"• **File:** `{upload_filename}`\n"
                 f"• **Added Tracks:** `{len(downloaded_audio_paths)}`\n"
                 f"• **Duration:** `{format_duration(out_duration)}`\n"
                 f"• **Size:** `{humanbytes(out_size)}`"
@@ -3065,7 +3085,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 client=client,
                 chat_id=query.message.chat.id,
                 file_path=output_file,
-                file_name=output_filename,
+                file_name=upload_filename,
                 media_type="video",
                 caption=caption,
                 thumb=user_thumb,
@@ -3363,9 +3383,10 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 is_upload=True,
             )
 
+            upload_filename = f"{base_name}.mp4"
             caption = (
                 f"🔀 **Video Merge Completed!** ({len(videos)} Videos)\n\n"
-                f"• **File Name:** `{output_filename}`\n"
+                f"• **File Name:** `{upload_filename}`\n"
                 f"• **Duration:** `{format_duration(out_duration)}`\n"
                 f"• **Size:** `{humanbytes(out_size)}`\n"
                 "• **Method:** `⚡ Fast Copy (Lossless)`"
@@ -3384,7 +3405,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 client=client,
                 chat_id=query.message.chat.id,
                 file_path=output_file,
-                file_name=output_filename,
+                file_name=upload_filename,
                 media_type="video",
                 caption=caption,
                 thumb=user_thumb,
@@ -3641,7 +3662,8 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 )
                 return
 
-            out_filename = os.path.basename(final_output_file)
+            final_ext = os.path.splitext(final_output_file)[1] or orig_ext
+            out_filename = f"{base_name}{final_ext}"
             out_duration = get_media_duration(final_output_file) or get_media_duration(downloaded_video)
             vid_w, vid_h = get_video_dimensions(final_output_file)
             user_thumb = get_user_thumbnail(user.id)
@@ -3771,10 +3793,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             analysis_text = format_ffprobe_video_info(existing_probe, fallback_name=orig_file_name)
             if len(analysis_text) > 4000:
                 analysis_text = analysis_text[:3990] + "\n\n*... (truncated)*"
-            await query.message.edit_text(
-                text=analysis_text,
-                reply_markup=get_back_to_video_keyboard(),
-            )
+            await query.message.edit_text(text=analysis_text)
             await query.answer()
             return
 
@@ -3840,10 +3859,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             if len(analysis_text) > 4000:
                 analysis_text = analysis_text[:3990] + "\n\n*... (truncated)*"
 
-            await query.message.edit_text(
-                text=analysis_text,
-                reply_markup=get_back_to_video_keyboard(),
-            )
+            await query.message.edit_text(text=analysis_text)
 
         except StopTransmission:
             logger.info(f"Video FFprobe task {task_id} was stopped by user.")
@@ -3932,8 +3948,17 @@ async def text_input_handler(client: Client, message: Message):
     Handles user text inputs when waiting for audio rename, trimming intervals, or custom FFmpeg commands.
     Maintains Single-Message navigation by updating the original menu message.
     """
-    user_id = message.from_user.id if message.from_user else 0
+    user = message.from_user
+    user_id = user.id if user else 0
     if user_id not in USER_STATES:
+        return
+
+    if user_id in USER_ACTIVE_TASKS:
+        await message.reply_text(
+            "⚠️ **You already have an active task running!**\n"
+            "Please wait for it to finish or cancel it first.",
+            quote=True,
+        )
         return
 
     state = USER_STATES[user_id]
@@ -3992,6 +4017,7 @@ async def text_input_handler(client: Client, message: Message):
 
         temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_rename_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
+        USER_ACTIVE_TASKS.add(user_id)
 
         try:
             tracker_down = ProgressTracker(
@@ -4118,6 +4144,7 @@ async def text_input_handler(client: Client, message: Message):
 
         temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_trim_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
+        USER_ACTIVE_TASKS.add(user_id)
 
         try:
             tracker_down = ProgressTracker(
@@ -4193,10 +4220,11 @@ async def text_input_handler(client: Client, message: Message):
                 is_upload=True,
             )
 
+            upload_name = f"{base_name}{orig_ext}"
             caption = (
                 f"✂️ **Trimmed Audio ({mode_label})**\n\n"
                 f"• **Range:** `{start_t}` ➔ `{end_t}`\n"
-                f"• **File:** `{trimmed_name}`"
+                f"• **File:** `{upload_name}`"
             )
             orig_performer = info.get("performer") if info.get("performer") != "Unknown Artist" else None
 
@@ -4208,7 +4236,7 @@ async def text_input_handler(client: Client, message: Message):
                     chat_id=chat_id,
                     document=trimmed_path,
                     caption=caption,
-                    file_name=trimmed_name,
+                    file_name=upload_name,
                     thumb=user_thumb,
                     force_document=True,
                     progress=tracker_up,
@@ -4218,7 +4246,7 @@ async def text_input_handler(client: Client, message: Message):
                     chat_id=chat_id,
                     audio=trimmed_path,
                     caption=caption,
-                    file_name=trimmed_name,
+                    file_name=upload_name,
                     performer=orig_performer,
                     duration=out_duration,
                     thumb=user_thumb,
@@ -4261,6 +4289,7 @@ async def text_input_handler(client: Client, message: Message):
 
         temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_ffmpeg_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
+        USER_ACTIVE_TASKS.add(user_id)
 
         try:
             tracker_down = ProgressTracker(
@@ -4337,10 +4366,11 @@ async def text_input_handler(client: Client, message: Message):
                 is_upload=True,
             )
 
+            upload_name = f"{base_name}{orig_ext}"
             caption = (
                 f"💻 **Processed with Custom FFmpeg**\n\n"
                 f"• **Command:** `{user_cmd}`\n"
-                f"• **File:** `{output_name}`"
+                f"• **File:** `{upload_name}`"
             )
             orig_performer = info.get("performer") if info.get("performer") != "Unknown Artist" else None
 
@@ -4352,7 +4382,7 @@ async def text_input_handler(client: Client, message: Message):
                     chat_id=chat_id,
                     document=output_path,
                     caption=caption,
-                    file_name=output_name,
+                    file_name=upload_name,
                     thumb=user_thumb,
                     force_document=True,
                     progress=tracker_up,
@@ -4362,7 +4392,7 @@ async def text_input_handler(client: Client, message: Message):
                     chat_id=chat_id,
                     audio=output_path,
                     caption=caption,
-                    file_name=output_name,
+                    file_name=upload_name,
                     performer=orig_performer,
                     duration=out_duration,
                     thumb=user_thumb,
@@ -4409,6 +4439,7 @@ async def text_input_handler(client: Client, message: Message):
 
         temp_dir = os.path.join(DOWNLOADS_DIR, f"{user_id}_frename_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
+        USER_ACTIVE_TASKS.add(user_id)
 
         try:
             tracker_down = ProgressTracker(
@@ -4502,6 +4533,7 @@ async def text_input_handler(client: Client, message: Message):
 
         temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_vrename_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
+        USER_ACTIVE_TASKS.add(user_id)
 
         try:
             tracker_down = ProgressTracker(
@@ -4723,6 +4755,7 @@ async def text_input_handler(client: Client, message: Message):
 
         temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_vtrim_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
+        USER_ACTIVE_TASKS.add(user_id)
 
         try:
             tracker_down = ProgressTracker(
@@ -4808,10 +4841,11 @@ async def text_input_handler(client: Client, message: Message):
                 is_upload=True,
             )
 
+            upload_name = f"{base_name}{orig_ext}"
             caption = (
                 f"✂️ **Trimmed Video ({mode_label})**\n\n"
                 f"• **Range:** `{start_t}` ➔ `{end_t}`\n"
-                f"• **File:** `{trimmed_name}`"
+                f"• **File:** `{upload_name}`"
             )
 
             user_thumb = get_user_thumbnail(user_id)
@@ -4826,7 +4860,7 @@ async def text_input_handler(client: Client, message: Message):
                 client=client,
                 chat_id=chat_id,
                 file_path=trimmed_path,
-                file_name=trimmed_name,
+                file_name=upload_name,
                 media_type="video",
                 caption=caption,
                 thumb=user_thumb,
@@ -4868,6 +4902,7 @@ async def text_input_handler(client: Client, message: Message):
 
         temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_vffmpeg_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
+        USER_ACTIVE_TASKS.add(user_id)
 
         try:
             tracker_down = ProgressTracker(
@@ -4953,10 +4988,11 @@ async def text_input_handler(client: Client, message: Message):
                 is_upload=True,
             )
 
+            upload_name = f"{base_name}{orig_ext}"
             caption = (
                 f"💻 **Processed with Custom Video FFmpeg**\n\n"
                 f"• **Command:** `{user_cmd}`\n"
-                f"• **File:** `{output_name}`"
+                f"• **File:** `{upload_name}`"
             )
 
             user_settings = get_user_settings(user_id)
@@ -4969,7 +5005,7 @@ async def text_input_handler(client: Client, message: Message):
                 client=client,
                 chat_id=chat_id,
                 file_path=output_path,
-                file_name=output_name,
+                file_name=upload_name,
                 media_type="video",
                 caption=caption,
                 thumb=user_thumb,
