@@ -11,8 +11,13 @@ Ushbu hujjat foydalanuvchi tomonidan loyiha uchun belgilangan barcha qat'iy tala
 
 ## 2. 🚀 Fayl Hajmi va Telegram Premium (4 GB)
 - Bot katta media fayllar bilan ishlaydi.
-- Foydalanuvchida **Telegram Premium** obunasi mavjud.
-- Standart Bot API (50 MB / 2 GB cheklovi) o'rniga bot **MTProto (Hydrogram)** asosida qurilgan bo'lib, **4 GB** gacha bo'lgan katta fayllarni yuklash/yuborish imkoniyatini ta'minlaydi.
+- Foydalanuvchida **Telegram Premium** obunasi mavjud (`USER_SESSION_STRING`).
+- **Telegram cheklovi:** Bot hisoblari maksimal 2 GB gacha fayllarni to'g'ridan-to'g'ri foydalanuvchiga yuborishi mumkin.
+- **2 GB dan 4 GB gacha yechim (Dump Channel):**
+  - 2 GB dan katta fayllar Premium Userbot orqali maxsus `DUMP_CHANNEL_ID` saqlash kanaliga yuklanadi (`save_file` + `send_video` / `send_document`).
+  - Bot ushbu postni avval foydalanuvchining shaxsiy chatiga nusxalashga (`copy_message`) urinadi.
+  - Agar Telegram cheklasa, foydalanuvchiga to'g'ridan-to'g'ri yuklab olish inline tugmasi (`📥 Download File (Channel)`) va kanalga a'zo bo'lish havolasi taqdim etiladi.
+  - Kanalni avtomatik yaratish uchun `py create_dump_channel.py` skripti mavjud.
 
 ---
 

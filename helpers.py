@@ -22,6 +22,10 @@ CANCELLED_TASKS = set()
 # Used by the 'Refresh' button to immediately update without waiting for the 8s timer
 ACTIVE_PROGRESS = {}
 
+# Set of user_ids that currently have an active processing task
+# Prevents duplicate parallel tasks from same user (e.g. double-clicking a button)
+USER_ACTIVE_TASKS: set = set()
+
 AUDIO_EXTENSIONS = (
     ".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg",
     ".opus", ".wma", ".mka", ".alac", ".aiff", ".amr",
@@ -558,18 +562,18 @@ def build_file_too_large_text(file_size: int, has_premium_session: bool = False)
             f"❌ **Upload Failed: File Exceeds 4 GB Limit!**\n\n"
             f"• **File Size:** `{humanbytes(file_size)}`\n"
             f"• **Telegram Premium Limit:** `4.00 GB (4000 MiB)`\n\n"
-            f"⚠️ Telegram hatto Premium akkauntlar uchun ham 4 GB dan katta fayllarni qabul qilmaydi.\n"
-            f"💡 **Yechim:** Faylni qismlarga bo'ling (Trim)."
+            f"⚠️ Telegram does not accept files larger than 4 GB, even for Premium accounts.\n"
+            f"💡 **Solution:** Split the file into parts (Trim)."
         )
     return (
         f"❌ **Upload Failed: File Exceeds 2 GB Limit!**\n\n"
         f"• **File Size:** `{humanbytes(file_size)}`\n"
         f"• **Telegram Bot Limit:** `2.00 GB (2000 MiB)`\n\n"
-        f"⚠️ **Telegram server cheklovi:**\n"
-        f"Telegram Bot hisoblari orqali faqat **2 GB (2000 MiB) gacha** fayllarni yuklash mumkin.\n\n"
-        f"💎 **4 GB gacha yuklash yechimi:**\n"
-        f"Sizda Telegram Premium bor bo'lsa, bot `.env` fayliga `USER_SESSION_STRING` kiritilsa, bot 4 GB gacha bo'lgan fayllarni Premium akkauntingiz orqali to'liq yuklab beradi!\n\n"
-        f"💡 **Yechim:** Faylni qismlarga bo'ling (Trim) yoki video hajmini siqing (Compress)."
+        f"⚠️ **Telegram server limit:**\n"
+        f"Bot accounts can only upload files up to **2 GB (2000 MiB)**.\n\n"
+        f"💎 **Up to 4 GB uploads:**\n"
+        f"If you have Telegram Premium, add `USER_SESSION_STRING` to the `.env` file. The bot will then upload files up to 4 GB through your Premium account!\n\n"
+        f"💡 **Solution:** Split the file into parts (Trim) or compress the video."
     )
 
 
@@ -2265,7 +2269,7 @@ def execute_ffmpeg_command(cmd: list[str], timeout: int = 300) -> Tuple[bool, st
 # CUSTOM THUMBNAIL MANAGEMENT
 # ==============================================================================
 
-THUMBNAIL_DIR = "thumbnails"
+THUMBNAIL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "thumbnails")
 
 
 def get_user_thumbnail(user_id: int) -> Optional[str]:
@@ -2324,7 +2328,7 @@ def delete_user_thumbnail(user_id: int) -> bool:
     return False
 
 
-SETTINGS_DB_PATH = "user_settings.db"
+SETTINGS_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_settings.db")
 
 
 def init_settings_db():

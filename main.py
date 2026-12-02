@@ -7,7 +7,7 @@ import shutil
 import signal
 import sys
 import time
-from typing import Optional
+from typing import Optional, Callable
 
 # Ensure an active asyncio event loop exists (required for Python 3.12, 3.13, 3.14+)
 try:
@@ -37,6 +37,8 @@ from hydrogram import Client, filters, StopTransmission
 from hydrogram.types import (
     Message,
     CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
 )
 
 import config
@@ -58,6 +60,7 @@ from helpers import (
     ProgressTracker,
     CANCELLED_TASKS,
     ACTIVE_PROGRESS,
+    USER_ACTIVE_TASKS,
     parse_time_range,
     trim_audio_file,
     trim_audio_file_with_progress,
@@ -174,21 +177,278 @@ def get_upload_client(file_size: int, default_client: Client) -> Client:
 async def ensure_upload_client(file_size: int, default_client: Client, chat_id: int) -> Client:
     """
     Returns the appropriate upload client for the given file size.
-    If user_client is selected (for >2GB files), first resolves the peer (chat_id)
-    so Telegram does not raise PEER_ID_INVALID on the upload call.
+    For >2GB files, targets DUMP_CHANNEL_ID via user_client to avoid PEER_ID_INVALID.
     """
     uploader = get_upload_client(file_size, default_client)
     if uploader is not default_client and uploader is user_client:
+        target = config.DUMP_CHANNEL_ID or chat_id
         try:
-            await user_client.get_chat(chat_id)
+            await user_client.get_chat(target)
         except Exception as e:
-            logger.warning(f"ensure_upload_client: could not resolve peer {chat_id} via user_client: {e}")
+            logger.warning(f"ensure_upload_client: could not resolve peer {target} via user_client: {e}")
     return uploader
+
+
+async def upload_media_result(
+    client: Client,
+    chat_id: int,
+    file_path: str,
+    file_name: str,
+    media_type: str = "video",
+    caption: str = "",
+    thumb: Optional[str] = None,
+    duration: int = 0,
+    width: int = 0,
+    height: int = 0,
+    progress: Optional[Callable] = None,
+    force_document: bool = False,
+    supports_streaming: bool = True,
+    status_msg: Optional[Message] = None,
+) -> bool:
+    """
+    Unified high-performance media uploader.
+    - Files <= 2 GB: Uploaded directly to the user's private chat via bot token.
+    - Files > 2 GB (up to 4 GB): Uploaded to DUMP_CHANNEL_ID via Telegram Premium userbot,
+      then copied to user chat or provided via direct download button.
+    """
+    if not os.path.exists(file_path):
+        logger.error(f"upload_media_result: file not found: {file_path}")
+        return False
+
+    out_size = os.path.getsize(file_path)
+    is_premium_active = bool(user_client and getattr(user_client, "is_connected", False))
+
+    if out_size > get_effective_max_upload_size():
+        if status_msg:
+            try:
+                await status_msg.edit_text(
+                    text=build_file_too_large_text(out_size, is_premium_active),
+                    reply_markup=get_back_to_video_keyboard(),
+                )
+            except Exception:
+                pass
+        return False
+
+    # Normal upload (<= 2 GB): send directly to user via bot
+    if out_size <= MAX_BOT_UPLOAD_SIZE:
+        if media_type == "video" and not force_document:
+            await client.send_video(
+                chat_id=chat_id,
+                video=file_path,
+                caption=caption,
+                file_name=file_name,
+                duration=duration,
+                width=width,
+                height=height,
+                thumb=thumb,
+                supports_streaming=supports_streaming,
+                progress=progress,
+            )
+        elif media_type == "audio" and not force_document:
+            await client.send_audio(
+                chat_id=chat_id,
+                audio=file_path,
+                caption=caption,
+                file_name=file_name,
+                duration=duration,
+                thumb=thumb,
+                progress=progress,
+            )
+        else:
+            await client.send_document(
+                chat_id=chat_id,
+                document=file_path,
+                caption=caption,
+                file_name=file_name,
+                thumb=thumb,
+                force_document=True,
+                progress=progress,
+            )
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        return True
+
+    # Large file (> 2 GB, up to 4 GB): requires Premium user_client and DUMP_CHANNEL_ID
+    if not is_premium_active:
+        if status_msg:
+            try:
+                await status_msg.edit_text(
+                    text=build_file_too_large_text(out_size, False),
+                    reply_markup=get_back_to_video_keyboard(),
+                )
+            except Exception:
+                pass
+        return False
+
+    dump_channel = config.DUMP_CHANNEL_ID
+    if not dump_channel:
+        no_dump_text = (
+            f"❌ **Upload Failed: File Exceeds 2 GB!**\n\n"
+            f"• **File Size:** `{humanbytes(out_size)}`\n"
+            f"• **Telegram Bot Limit:** `2.00 GB (2000 MiB)`\n\n"
+            f"⚠️ Telegram bots cannot upload files larger than 2 GB directly to private chats.\n"
+            f"To enable up to 4 GB uploads via your Telegram Premium session, please add `DUMP_CHANNEL_ID` to your `.env` file or run `py create_dump_channel.py`!"
+        )
+        if status_msg:
+            try:
+                await status_msg.edit_text(no_dump_text, reply_markup=get_back_to_video_keyboard())
+            except Exception:
+                pass
+        else:
+            await client.send_message(chat_id, no_dump_text)
+        return False
+
+    # Upload to Dump Channel via user_client (Premium 4 GB engine)
+    logger.info(f"Uploading >2GB file ({humanbytes(out_size)}) to Dump Channel {dump_channel} via userbot...")
+    sent_msg = None
+    if media_type == "video" and not force_document:
+        sent_msg = await user_client.send_video(
+            chat_id=dump_channel,
+            video=file_path,
+            caption=caption,
+            file_name=file_name,
+            duration=duration,
+            width=width,
+            height=height,
+            thumb=thumb,
+            supports_streaming=supports_streaming,
+            progress=progress,
+        )
+    elif media_type == "audio" and not force_document:
+        sent_msg = await user_client.send_audio(
+            chat_id=dump_channel,
+            audio=file_path,
+            caption=caption,
+            file_name=file_name,
+            duration=duration,
+            thumb=thumb,
+            progress=progress,
+        )
+    else:
+        sent_msg = await user_client.send_document(
+            chat_id=dump_channel,
+            document=file_path,
+            caption=caption,
+            file_name=file_name,
+            thumb=thumb,
+            force_document=True,
+            progress=progress,
+        )
+
+    if not sent_msg:
+        logger.error("Failed to upload file to dump channel via userbot.")
+        return False
+
+    # Step A: Attempt server-side direct copy from Dump Channel to user private chat
+    copied = False
+    try:
+        await client.copy_message(
+            chat_id=chat_id,
+            from_chat_id=dump_channel,
+            message_id=sent_msg.id,
+            caption=caption,
+        )
+        copied = True
+        logger.info(f"Successfully copied >2GB message {sent_msg.id} directly to user {chat_id}")
+    except Exception as e:
+        logger.info(f"Direct copy_message to user chat unavailable ({e}). Offering dump channel access link.")
+
+    if copied:
+        # Automatically clean up the temporary file from the dump channel
+        try:
+            await sent_msg.delete()
+            logger.info(f"Cleaned up temporary message {sent_msg.id} from dump channel.")
+        except Exception as e:
+            logger.warning(f"Could not delete temporary message from dump channel: {e}")
+
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        return True
+
+    # Step B: If direct copy is restricted by Telegram, provide channel post link & invite link
+    channel_obj = None
+    try:
+        channel_obj = await client.get_chat(dump_channel)
+    except Exception:
+        try:
+            channel_obj = await user_client.get_chat(dump_channel)
+        except Exception:
+            pass
+
+    username = getattr(channel_obj, "username", None) if channel_obj else None
+    if username:
+        post_link = f"https://t.me/{username}/{sent_msg.id}"
+        invite_link = f"https://t.me/{username}"
+    else:
+        clean_id = str(dump_channel).replace("-100", "")
+        post_link = f"https://t.me/c/{clean_id}/{sent_msg.id}"
+        invite_link = getattr(channel_obj, "invite_link", None) if channel_obj else None
+        if not invite_link:
+            try:
+                invite_link = await client.export_chat_invite_link(dump_channel)
+            except Exception:
+                try:
+                    invite_link = await user_client.export_chat_invite_link(dump_channel)
+                except Exception:
+                    pass
+
+    buttons = [
+        [InlineKeyboardButton("📥 Download File (Channel)", url=post_link)]
+    ]
+    if invite_link:
+        buttons.append([InlineKeyboardButton("🔗 Join Storage Channel", url=invite_link)])
+    buttons.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_video")])
+
+    success_text = (
+        f"✅ **Large Media Processed Successfully!**\n\n"
+        f"• **File Name:** `{file_name}`\n"
+        f"• **File Size:** `{humanbytes(out_size)}` 🚀\n\n"
+        f"ℹ️ *Due to Telegram Bot API restrictions, files larger than 2 GB are securely delivered via our storage channel.*\n"
+        f"Click the button below to view or download your file:"
+    )
+
+    if status_msg:
+        try:
+            await status_msg.edit_text(
+                text=success_text,
+                reply_markup=InlineKeyboardMarkup(buttons),
+            )
+        except Exception:
+            await client.send_message(
+                chat_id=chat_id,
+                text=success_text,
+                reply_markup=InlineKeyboardMarkup(buttons),
+            )
+    else:
+        await client.send_message(
+            chat_id=chat_id,
+            text=success_text,
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
+    return True
 
 
 # In-memory dictionary for active user input states
 # Structure: {user_id: {"action": str, "menu_msg_id": int, "media_msg_id": int, "chat_id": int}}
 USER_STATES = {}
+
+# Absolute base directory so downloads/thumbnails do not depend on the working directory
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
+
+
+def discard_user_state(user_id: int):
+    """Removes a user's session state and deletes any temp files it still references."""
+    state = USER_STATES.pop(user_id, None)
+    if state and state.get("temp_dir"):
+        shutil.rmtree(state["temp_dir"], ignore_errors=True)
+    return state
 
 # Text templates (English)
 START_TEXT = """
@@ -296,8 +556,8 @@ def build_video_menu_text(message: Message) -> str:
         effective_max = get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
-                f"\n\n⚠️ **Ogohlantirish:** Ushbu fayl hajmi **{humanbytes(effective_max)} dan katta**! "
-                f"Telegram serverlari maksimal {humanbytes(effective_max)} gacha bo'lgan fayllarni qayta yuklay oladi."
+                f"\n\n⚠️ **Warning:** This file is larger than **{humanbytes(effective_max)}**! "
+                f"Telegram can only re-upload files up to {humanbytes(effective_max)}."
             )
 
         return (
@@ -331,8 +591,8 @@ def build_file_menu_text(message: Message) -> str:
         effective_max = get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
-                f"\n\n⚠️ **Ogohlantirish:** Ushbu fayl hajmi **{humanbytes(effective_max)} dan katta**! "
-                f"Telegram serverlari {humanbytes(effective_max)} gacha bo'lgan fayllarni qayta yuklay oladi."
+                f"\n\n⚠️ **Warning:** This file is larger than **{humanbytes(effective_max)}**! "
+                f"Telegram can only re-upload files up to {humanbytes(effective_max)}."
             )
 
         return (
@@ -443,7 +703,7 @@ async def photo_thumbnail_handler(client: Client, message: Message):
     user = message.from_user
     user_id = user.id if user else 0
 
-    temp_dir = os.path.join("downloads", f"{user_id}_thumb_{int(time.time())}")
+    temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_thumb_{int(time.time())}")
     os.makedirs(temp_dir, exist_ok=True)
     temp_input = os.path.join(temp_dir, "input_photo.jpg")
 
@@ -681,6 +941,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         task_id = data.split("cancel_", 1)[1]
         CANCELLED_TASKS.add(task_id)
         ACTIVE_PROGRESS.pop(task_id, None)
+        USER_ACTIVE_TASKS.discard(user.id if user else 0)
         back_kb = get_back_to_audio_keyboard()
         if user and user.id in USER_STATES:
             popped_state = USER_STATES.pop(user.id, None)
@@ -751,7 +1012,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
     # --- HOME / START MENU NAVIGATION ---
     elif data == "home":
         if user:
-            USER_STATES.pop(user.id, None)
+            discard_user_state(user.id)
         await query.message.edit_text(
             text=START_TEXT.format(first_name=first_name),
             reply_markup=get_start_keyboard(),
@@ -784,7 +1045,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
     elif data == "close_menu":
         if user:
-            USER_STATES.pop(user.id, None)
+            discard_user_state(user.id)
         try:
             # Delete both the bot's menu message and the user's original media message
             message_ids_to_delete = [query.message.id]
@@ -905,9 +1166,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Starting audio merge process...")
-        temp_dir = os.path.join("downloads", f"{user.id}_merge_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_merge_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         downloaded_paths = []
@@ -1077,6 +1343,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -1101,6 +1368,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Starting metadata title removal...")
         await query.message.edit_text(
@@ -1108,7 +1380,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             reply_markup=get_cancel_process_keyboard(task_id),
         )
 
-        temp_dir = os.path.join("downloads", f"{user.id}_rmtitle_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_rmtitle_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -1216,6 +1488,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -1240,6 +1513,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Starting FFprobe analysis...")
         await query.message.edit_text(
@@ -1247,7 +1525,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             reply_markup=get_cancel_process_keyboard(task_id),
         )
 
-        temp_dir = os.path.join("downloads", f"{user.id}_ffprobe_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_ffprobe_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -1313,13 +1591,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
 
     elif data == "audio_trimmer":
         if user:
-            USER_STATES.pop(user.id, None)
+            discard_user_state(user.id)
         trimmer_text = (
             "✂️ **Audio Trimmer Options**\n\n"
             "Please choose your preferred trimming method:\n\n"
@@ -1420,7 +1699,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
     elif data == "audio_menu_back":
         if user:
-            USER_STATES.pop(user.id, None)
+            discard_user_state(user.id)
         # Restore main Audio Management Menu in the same message
         await query.message.edit_text(
             text=build_audio_menu_text(query.message),
@@ -1441,7 +1720,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 effective_max = get_effective_max_upload_size()
                 if t_info.get("file_size", 0) > effective_max:
                     await query.answer(
-                        f"⚠️ Ushbu fayl {humanbytes(effective_max)} dan katta! Telegram {humanbytes(effective_max)} dan katta fayllarni qayta yuklay olmaydi.",
+                        f"⚠️ This file is larger than {humanbytes(effective_max)}! Telegram cannot re-upload files larger than {humanbytes(effective_max)}.",
                         show_alert=True,
                     )
                     return
@@ -1486,6 +1765,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Downloading video for metadata analysis...")
         await query.message.edit_text(
@@ -1493,7 +1777,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             reply_markup=get_cancel_process_keyboard(task_id),
         )
 
-        temp_dir = os.path.join("downloads", f"{user.id}_vmeta_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_vmeta_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
         cleanup_needed = True
 
@@ -1591,6 +1875,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             if cleanup_needed:
                 shutil.rmtree(temp_dir, ignore_errors=True)
         return
@@ -1694,6 +1979,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
         USER_STATES.pop(user.id, None)
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         base_name, ext = os.path.splitext(saved_file_name)
         if not ext:
@@ -1767,38 +2057,23 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 vid_w = vid_info.width or 0
                 vid_h = vid_info.height or 0
 
-            uploader = await ensure_upload_client(out_size, client, query.message.chat.id)
             user_settings = get_user_settings(user.id)
-            if user_settings.get("upload_video") != "file":
-                await uploader.send_video(
-                    chat_id=query.message.chat.id,
-                    video=output_path,
-                    caption=caption,
-                    file_name=saved_file_name,
-                    duration=out_duration or (vid_info.duration if vid_info else 0),
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=query.message.chat.id,
-                    document=output_path,
-                    caption=caption,
-                    file_name=saved_file_name,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            # Delete the menu message
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            await upload_media_result(
+                client=client,
+                chat_id=query.message.chat.id,
+                file_path=output_path,
+                file_name=saved_file_name,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration or (vid_info.duration if vid_info else 0),
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=query.message if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"Metadata apply task {task_id} cancelled.")
@@ -1818,6 +2093,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             if vid_temp_dir:
                 shutil.rmtree(vid_temp_dir, ignore_errors=True)
         return
@@ -1901,6 +2177,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
         else:
             task_id = f"{user.id}_{query.message.id}"
             CANCELLED_TASKS.discard(task_id)
+            # Prevent duplicate parallel tasks from same user
+            if user.id in USER_ACTIVE_TASKS:
+                await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+                return
+            USER_ACTIVE_TASKS.add(user.id)
 
             await query.answer("Downloading video for Stream Remover...")
             await query.message.edit_text(
@@ -1908,7 +2189,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 reply_markup=get_cancel_process_keyboard(task_id),
             )
 
-            temp_dir = os.path.join("downloads", f"{user.id}_vrem_{int(time.time())}")
+            temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_vrem_{int(time.time())}")
             os.makedirs(temp_dir, exist_ok=True)
             cleanup_needed = True
 
@@ -2068,6 +2349,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
         USER_STATES.pop(user.id, None)
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         base_name, ext = os.path.splitext(saved_file_name)
         if not ext:
@@ -2145,38 +2431,23 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 vid_w = vid_info.width or 0
                 vid_h = vid_info.height or 0
 
-            uploader = await ensure_upload_client(out_size, client, query.message.chat.id)
             user_settings = get_user_settings(user.id)
-            if user_settings.get("upload_video") != "file":
-                await uploader.send_video(
-                    chat_id=query.message.chat.id,
-                    video=output_path,
-                    caption=caption,
-                    file_name=saved_file_name,
-                    duration=out_duration or (vid_info.duration if vid_info else 0),
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=query.message.chat.id,
-                    document=output_path,
-                    caption=caption,
-                    file_name=saved_file_name,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            # Delete the menu message
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            await upload_media_result(
+                client=client,
+                chat_id=query.message.chat.id,
+                file_path=output_path,
+                file_name=saved_file_name,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration or (vid_info.duration if vid_info else 0),
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=query.message if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"Stream removal task {task_id} cancelled.")
@@ -2196,6 +2467,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             if vid_temp_dir:
                 shutil.rmtree(vid_temp_dir, ignore_errors=True)
         return
@@ -2233,6 +2505,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
         else:
             task_id = f"{user.id}_{query.message.id}"
             CANCELLED_TASKS.discard(task_id)
+            # Prevent duplicate parallel tasks from same user
+            if user.id in USER_ACTIVE_TASKS:
+                await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+                return
+            USER_ACTIVE_TASKS.add(user.id)
 
             await query.answer("Downloading video for Stream Extractor...")
             await query.message.edit_text(
@@ -2240,7 +2517,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 reply_markup=get_cancel_process_keyboard(task_id),
             )
 
-            temp_dir = os.path.join("downloads", f"{user.id}_vext_{int(time.time())}")
+            temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_vext_{int(time.time())}")
             os.makedirs(temp_dir, exist_ok=True)
 
             try:
@@ -2394,6 +2671,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
         USER_STATES.pop(user.id, None)
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         extract_list = sorted(list(selected_indices))
         total_extract = len(extract_list)
@@ -2473,46 +2755,27 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     caption += f"\n• **Title:** `{title}`"
 
                 out_duration = get_media_duration(out_path)
-                uploader = await ensure_upload_client(out_size, client, query.message.chat.id)
-
                 user_settings = get_user_settings(user.id)
                 audio_as_file = user_settings.get("upload_audio") == "file"
                 video_as_file = user_settings.get("upload_video") == "file"
+                vid_w, vid_h = get_video_dimensions(out_path) if ctype == "video" else (0, 0)
+                force_doc = audio_as_file if ctype == "audio" else (video_as_file if ctype == "video" else True)
 
-                if ctype == "audio" and not audio_as_file:
-                    await uploader.send_audio(
-                        chat_id=query.message.chat.id,
-                        audio=out_path,
-                        caption=caption,
-                        file_name=out_filename,
-                        duration=out_duration,
-                        thumb=user_thumb,
-                        progress=tracker_up,
-                    )
-                elif ctype == "video" and not video_as_file:
-                    vid_w, vid_h = get_video_dimensions(out_path)
-                    await uploader.send_video(
-                        chat_id=query.message.chat.id,
-                        video=out_path,
-                        caption=caption,
-                        file_name=out_filename,
-                        duration=out_duration,
-                        width=vid_w or 0,
-                        height=vid_h or 0,
-                        thumb=user_thumb,
-                        supports_streaming=True,
-                        progress=tracker_up,
-                    )
-                else:
-                    await uploader.send_document(
-                        chat_id=query.message.chat.id,
-                        document=out_path,
-                        caption=caption,
-                        file_name=out_filename,
-                        thumb=user_thumb,
-                        force_document=True,
-                        progress=tracker_up,
-                    )
+                await upload_media_result(
+                    client=client,
+                    chat_id=query.message.chat.id,
+                    file_path=out_path,
+                    file_name=out_filename,
+                    media_type=ctype,
+                    caption=caption,
+                    thumb=user_thumb,
+                    duration=out_duration or 0,
+                    width=vid_w or 0,
+                    height=vid_h or 0,
+                    progress=tracker_up,
+                    force_document=force_doc,
+                    status_msg=None,
+                )
 
             # Delete the menu message once all extractions are uploaded
             if task_id not in CANCELLED_TASKS:
@@ -2539,6 +2802,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             if vid_temp_dir:
                 shutil.rmtree(vid_temp_dir, ignore_errors=True)
         return
@@ -2615,9 +2879,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
         USER_STATES.pop(user.id, None)
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Starting video audio merge process...")
-        temp_dir = os.path.join("downloads", f"{user.id}_vmux_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_vmux_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         downloaded_audio_paths = []
@@ -2786,42 +3055,27 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 f"• **Size:** `{humanbytes(out_size)}`"
             )
 
-            uploader = await ensure_upload_client(out_size, client, query.message.chat.id)
             user_settings = get_user_settings(user.id)
-            if user_settings.get("upload_video") != "file":
-                vid_info = target_msg.video if target_msg and target_msg.video else None
-                if not vid_w and vid_info:
-                    vid_w = vid_info.width or 0
-                    vid_h = vid_info.height or 0
-                await uploader.send_video(
-                    chat_id=query.message.chat.id,
-                    video=output_file,
-                    caption=caption,
-                    file_name=output_filename,
-                    duration=out_duration or (vid_info.duration if vid_info else 0),
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=query.message.chat.id,
-                    document=output_file,
-                    caption=caption,
-                    file_name=output_filename,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            # Delete the menu message
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            vid_info = target_msg.video if target_msg and target_msg.video else None
+            if not vid_w and vid_info:
+                vid_w = vid_info.width or 0
+                vid_h = vid_info.height or 0
+            await upload_media_result(
+                client=client,
+                chat_id=query.message.chat.id,
+                file_path=output_file,
+                file_name=output_filename,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration or (vid_info.duration if vid_info else 0),
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=query.message if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"Video audio merge task {task_id} cancelled.")
@@ -2841,13 +3095,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
 
     elif data == "video_trimmer":
         if user:
-            USER_STATES.pop(user.id, None)
+            discard_user_state(user.id)
         trimmer_text = (
             "✂️ **Video Trimmer Options**\n\n"
             "Please choose your preferred trimming method:\n\n"
@@ -2986,9 +3241,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
         USER_STATES.pop(user.id, None)
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Starting Fast Copy video merge...")
-        temp_dir = os.path.join("downloads", f"{user.id}_vmerge_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_vmerge_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         downloaded_paths = []
@@ -3118,37 +3378,23 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     vid_w = first_msg.video.width or 0
                     vid_h = first_msg.video.height or 0
 
-            uploader = await ensure_upload_client(out_size, client, query.message.chat.id)
             user_settings = get_user_settings(user.id)
-            if user_settings.get("upload_video") != "file":
-                await uploader.send_video(
-                    chat_id=query.message.chat.id,
-                    video=output_file,
-                    caption=caption,
-                    duration=out_duration,
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    file_name=output_filename,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=query.message.chat.id,
-                    document=output_file,
-                    caption=caption,
-                    file_name=output_filename,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            await upload_media_result(
+                client=client,
+                chat_id=query.message.chat.id,
+                file_path=output_file,
+                file_name=output_filename,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration or 0,
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=query.message if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"Video merge task {task_id} cancelled.")
@@ -3168,6 +3414,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -3244,9 +3491,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
         USER_STATES.pop(user.id, None)
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Starting video subtitle merge process...")
-        temp_dir = os.path.join("downloads", f"{user.id}_vsub_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_vsub_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         downloaded_sub_paths = []
@@ -3416,41 +3668,27 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 f"• **Size:** `{humanbytes(out_size)}`"
             )
 
-            uploader = await ensure_upload_client(out_size, client, query.message.chat.id)
             user_settings = get_user_settings(user.id)
-            if user_settings.get("upload_video") != "file":
-                vid_info = target_msg.video if target_msg and target_msg.video else None
-                if not vid_w and vid_info:
-                    vid_w = vid_info.width or 0
-                    vid_h = vid_info.height or 0
-                await uploader.send_video(
-                    chat_id=query.message.chat.id,
-                    video=final_output_file,
-                    caption=caption,
-                    file_name=out_filename,
-                    duration=out_duration or (vid_info.duration if vid_info else 0),
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=query.message.chat.id,
-                    document=final_output_file,
-                    caption=caption,
-                    file_name=out_filename,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            vid_info = target_msg.video if target_msg and target_msg.video else None
+            if not vid_w and vid_info:
+                vid_w = vid_info.width or 0
+                vid_h = vid_info.height or 0
+            await upload_media_result(
+                client=client,
+                chat_id=query.message.chat.id,
+                file_path=final_output_file,
+                file_name=out_filename,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration or (vid_info.duration if vid_info else 0),
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=query.message if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"Video subtitle merge task {task_id} cancelled.")
@@ -3470,6 +3708,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -3541,6 +3780,11 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
         task_id = f"{user.id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
+        # Prevent duplicate parallel tasks from same user
+        if user.id in USER_ACTIVE_TASKS:
+            await query.answer("\u26a0\ufe0f You already have an active task running! Please wait or cancel it first.", show_alert=True)
+            return
+        USER_ACTIVE_TASKS.add(user.id)
 
         await query.answer("Starting FFprobe video analysis...")
         await query.message.edit_text(
@@ -3548,7 +3792,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             reply_markup=get_cancel_process_keyboard(task_id),
         )
 
-        temp_dir = os.path.join("downloads", f"{user.id}_vffprobe_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user.id}_vffprobe_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -3615,6 +3859,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -3633,6 +3878,16 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
     # --- FILE MENU IN-PLACE ACTIONS ---
     elif data == "file_rename":
+        media_msg_id = query.message.reply_to_message_id or (
+            query.message.reply_to_message.id if query.message.reply_to_message else None
+        )
+        if user:
+            USER_STATES[user.id] = {
+                "action": "file_rename",
+                "menu_msg_id": query.message.id,
+                "media_msg_id": media_msg_id,
+                "chat_id": query.message.chat.id,
+            }
         await query.message.edit_text(
             text=(
                 "✏️ **File Rename Mode**\n\n"
@@ -3735,7 +3990,7 @@ async def text_input_handler(client: Client, message: Message):
         else:
             new_file_name = raw_name
 
-        temp_dir = os.path.join("downloads", f"{user_id}_rename_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_rename_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -3837,6 +4092,7 @@ async def text_input_handler(client: Client, message: Message):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -3860,7 +4116,7 @@ async def text_input_handler(client: Client, message: Message):
         is_accurate = (action == "trim_accurate")
         mode_label = "Frame Accuracy" if is_accurate else "Fast Copy"
 
-        temp_dir = os.path.join("downloads", f"{user_id}_trim_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_trim_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -3994,6 +4250,7 @@ async def text_input_handler(client: Client, message: Message):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -4002,7 +4259,7 @@ async def text_input_handler(client: Client, message: Message):
         user_cmd = message.text.strip()
         USER_STATES.pop(user_id, None)
 
-        temp_dir = os.path.join("downloads", f"{user_id}_ffmpeg_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_ffmpeg_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -4137,6 +4394,99 @@ async def text_input_handler(client: Client, message: Message):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        return
+
+
+    elif action == "file_rename":
+        USER_STATES.pop(user_id, None)
+        raw_name = message.text.strip()
+        if not os.path.splitext(raw_name)[1]:
+            new_file_name = f"{raw_name}{orig_ext}"
+        else:
+            new_file_name = raw_name
+
+        temp_dir = os.path.join(DOWNLOADS_DIR, f"{user_id}_frename_{int(time.time())}")
+        os.makedirs(temp_dir, exist_ok=True)
+
+        try:
+            tracker_down = ProgressTracker(
+                client=client,
+                message=menu_msg,
+                task_id=task_id,
+                action_name="📥 **Downloading File for Rename...**",
+                interval=8.0,
+                is_upload=False,
+            )
+
+            await menu_msg.edit_text(
+                "📥 **Downloading File...**\n\nStarting download for rename...",
+                reply_markup=get_cancel_process_keyboard(task_id),
+            )
+
+            downloaded = await download_media_with_retry(
+                client=client,
+                message=target,
+                file_name=os.path.join(temp_dir, orig_name),
+                progress=tracker_down,
+            )
+
+            if task_id in CANCELLED_TASKS:
+                return
+
+            if not downloaded or not os.path.exists(downloaded):
+                await menu_msg.edit_text(
+                    "❌ **Failed to download the file!**",
+                    reply_markup=get_back_to_file_keyboard(),
+                )
+                return
+
+            renamed_path = os.path.join(temp_dir, new_file_name)
+            os.rename(downloaded, renamed_path)
+
+            tracker_up = ProgressTracker(
+                client=client,
+                message=menu_msg,
+                task_id=task_id,
+                action_name="📤 **Uploading Renamed File...**",
+                interval=8.0,
+                is_upload=True,
+            )
+
+            caption = f"✏️ **Renamed to:** `{new_file_name}`"
+            await upload_media_result(
+                client=client,
+                chat_id=chat_id,
+                file_path=renamed_path,
+                file_name=new_file_name,
+                media_type="file",
+                caption=caption,
+                thumb=get_user_thumbnail(user_id),
+                progress=tracker_up,
+                force_document=True,
+                status_msg=menu_msg if task_id not in CANCELLED_TASKS else None,
+            )
+
+        except StopTransmission:
+            logger.info(f"File rename task {task_id} cancelled.")
+            try:
+                await menu_msg.edit_text(
+                    "🚫 **Process Cancelled!**",
+                    reply_markup=get_back_to_file_keyboard(),
+                )
+            except Exception:
+                pass
+        except Exception as e:
+            logger.error(f"Error during file rename: {e}", exc_info=True)
+            await menu_msg.edit_text(
+                f"❌ **Error during rename:** `{e}`",
+                reply_markup=get_back_to_file_keyboard(),
+            )
+        finally:
+            CANCELLED_TASKS.discard(task_id)
+            ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -4150,7 +4500,7 @@ async def text_input_handler(client: Client, message: Message):
         else:
             new_file_name = raw_name
 
-        temp_dir = os.path.join("downloads", f"{user_id}_vrename_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_vrename_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -4214,39 +4564,24 @@ async def text_input_handler(client: Client, message: Message):
                 vid_w = info.get("width") or 0
                 vid_h = info.get("height") or 0
 
-            uploader = await ensure_upload_client(out_size, client, chat_id)
             user_settings = get_user_settings(user_id)
-            if user_settings.get("upload_video") != "file":
-                out_duration = get_media_duration(renamed_path) or info.get("duration", 0)
-                await uploader.send_video(
-                    chat_id=chat_id,
-                    video=renamed_path,
-                    caption=caption,
-                    file_name=new_file_name,
-                    duration=out_duration,
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=chat_id,
-                    document=renamed_path,
-                    caption=caption,
-                    file_name=new_file_name,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            # Delete the menu message
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await menu_msg.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            out_duration = get_media_duration(renamed_path) or info.get("duration", 0)
+            await upload_media_result(
+                client=client,
+                chat_id=chat_id,
+                file_path=renamed_path,
+                file_name=new_file_name,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration,
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=menu_msg if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"Video rename task {task_id} cancelled.")
@@ -4267,6 +4602,7 @@ async def text_input_handler(client: Client, message: Message):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -4385,7 +4721,7 @@ async def text_input_handler(client: Client, message: Message):
         is_accurate = (action == "video_trim_accurate")
         mode_label = "Frame Accuracy" if is_accurate else "Fast Copy"
 
-        temp_dir = os.path.join("downloads", f"{user_id}_vtrim_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_vtrim_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -4480,42 +4816,27 @@ async def text_input_handler(client: Client, message: Message):
 
             user_thumb = get_user_thumbnail(user_id)
 
-            uploader = await ensure_upload_client(out_size, client, chat_id)
             user_settings = get_user_settings(user_id)
-            if user_settings.get("upload_video") != "file":
-                vid_info = target.video if target and target.video else None
-                if not vid_w and vid_info:
-                    vid_w = vid_info.width or 0
-                    vid_h = vid_info.height or 0
-                await uploader.send_video(
-                    chat_id=chat_id,
-                    video=trimmed_path,
-                    caption=caption,
-                    file_name=trimmed_name,
-                    duration=out_duration or (vid_info.duration if vid_info else 0),
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=chat_id,
-                    document=trimmed_path,
-                    caption=caption,
-                    file_name=trimmed_name,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            # Delete the menu message
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await menu_msg.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            vid_info = target.video if target and target.video else None
+            if not vid_w and vid_info:
+                vid_w = vid_info.width or 0
+                vid_h = vid_info.height or 0
+            await upload_media_result(
+                client=client,
+                chat_id=chat_id,
+                file_path=trimmed_path,
+                file_name=trimmed_name,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration or (vid_info.duration if vid_info else 0),
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=menu_msg if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"Video trim task {task_id} cancelled.")
@@ -4536,6 +4857,7 @@ async def text_input_handler(client: Client, message: Message):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -4544,7 +4866,7 @@ async def text_input_handler(client: Client, message: Message):
         user_cmd = message.text.strip()
         USER_STATES.pop(user_id, None)
 
-        temp_dir = os.path.join("downloads", f"{user_id}_vffmpeg_{int(time.time())}")
+        temp_dir = os.path.join(DOWNLOADS_DIR,f"{user_id}_vffmpeg_{int(time.time())}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -4637,41 +4959,27 @@ async def text_input_handler(client: Client, message: Message):
                 f"• **File:** `{output_name}`"
             )
 
-            uploader = await ensure_upload_client(out_size, client, chat_id)
             user_settings = get_user_settings(user_id)
-            if user_settings.get("upload_video") != "file":
-                vid_info = target.video if target and target.video else None
-                if not vid_w and vid_info:
-                    vid_w = vid_info.width or 0
-                    vid_h = vid_info.height or 0
-                await uploader.send_video(
-                    chat_id=chat_id,
-                    video=output_path,
-                    caption=caption,
-                    file_name=output_name,
-                    duration=out_duration,
-                    width=vid_w or 0,
-                    height=vid_h or 0,
-                    thumb=user_thumb,
-                    supports_streaming=True,
-                    progress=tracker_up,
-                )
-            else:
-                await uploader.send_document(
-                    chat_id=chat_id,
-                    document=output_path,
-                    caption=caption,
-                    file_name=output_name,
-                    thumb=user_thumb,
-                    force_document=True,
-                    progress=tracker_up,
-                )
-
-            if task_id not in CANCELLED_TASKS:
-                try:
-                    await menu_msg.delete()
-                except Exception:
-                    pass
+            force_doc = user_settings.get("upload_video") == "file"
+            vid_info = target.video if target and target.video else None
+            if not vid_w and vid_info:
+                vid_w = vid_info.width or 0
+                vid_h = vid_info.height or 0
+            await upload_media_result(
+                client=client,
+                chat_id=chat_id,
+                file_path=output_path,
+                file_name=output_name,
+                media_type="video",
+                caption=caption,
+                thumb=user_thumb,
+                duration=out_duration or 0,
+                width=vid_w or 0,
+                height=vid_h or 0,
+                progress=tracker_up,
+                force_document=force_doc,
+                status_msg=menu_msg if task_id not in CANCELLED_TASKS else None,
+            )
 
         except StopTransmission:
             logger.info(f"FFmpeg task {task_id} cancelled.")
@@ -4692,6 +5000,7 @@ async def text_input_handler(client: Client, message: Message):
         finally:
             CANCELLED_TASKS.discard(task_id)
             ACTIVE_PROGRESS.pop(task_id, None)
+            USER_ACTIVE_TASKS.discard(user.id if user else 0)
             shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
@@ -4708,6 +5017,14 @@ async def run_bot():
             logger.info(f"🚀 Userbot connected as {u_me.first_name} (@{u_me.username or u_me.id}) - {prem_status}")
         except Exception as e:
             logger.error(f"Failed to start Premium Userbot: {e}")
+    if config.DUMP_CHANNEL_ID:
+        try:
+            ch = await app.get_chat(config.DUMP_CHANNEL_ID)
+            logger.info(f"📦 Dump Channel connected: '{ch.title}' (ID: {ch.id})")
+        except Exception as e:
+            logger.warning(f"⚠️ DUMP_CHANNEL_ID ({config.DUMP_CHANNEL_ID}) is not accessible by bot: {e}")
+    else:
+        logger.info("ℹ️ DUMP_CHANNEL_ID not set in .env. Run 'py create_dump_channel.py' to enable 4 GB uploads.")
     try:
         # Sleep in 1-second chunks so Windows console can trigger Ctrl+C immediately
         while True:

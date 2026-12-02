@@ -15,7 +15,7 @@ A high-performance Telegram Media Bot designed for handling videos, audios, and 
 ## 🛠️ Setup Instructions
 
 ### 1. Requirements
-Python 3.9+ (Fully compatible with Python 3.14).
+Python 3.14+ (required by the project configuration and supported runtime).
 
 ### 2. Install Dependencies
 ```bash
@@ -44,7 +44,23 @@ API_HASH=abcdef1234567890abcdef1234567890
 BOT_TOKEN=1234567890:ABCdefGHIjklMNOpqrsTUVwxyz
 ```
 
-### 5. Run the Bot
+### 5. Enable 4 GB Large Uploads (Dump Channel)
+Telegram limits all bot accounts to 2 GB maximum. To upload files between **2 GB and 4 GB**, the bot uses your Telegram Premium userbot session and a private Dump Channel:
+
+1. **Automatic Setup (Recommended):**
+   Run the setup script:
+   ```bash
+   py create_dump_channel.py
+   ```
+   This will automatically create a private storage channel, add the bot as administrator, and update `DUMP_CHANNEL_ID` in your `.env`.
+
+2. **Manual Setup:**
+   Create a private Telegram channel, add both your Premium account and the bot as administrators, get the channel ID (e.g., `-1001234567890`), and set `DUMP_CHANNEL_ID` in `.env`:
+   ```env
+   DUMP_CHANNEL_ID=-1001234567890
+   ```
+
+### 6. Run the Bot
 ```bash
 py main.py
 ```
