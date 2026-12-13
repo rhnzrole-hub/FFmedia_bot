@@ -26,6 +26,42 @@ ACTIVE_PROGRESS = {}
 # Prevents duplicate parallel tasks from same user (e.g. double-clicking a button)
 USER_ACTIVE_TASKS: set = set()
 
+# Metadata for each user's currently active task (used by /active_task and /cancel_task)
+USER_TASK_INFO: dict = {}
+
+
+def _extract_user_id_from_task(task_id: Optional[str]) -> Optional[int]:
+    """Extracts the integer user_id from a '{user_id}_{message_id}' task_id."""
+    if not task_id or "_" not in str(task_id):
+        return None
+    prefix = str(task_id).split("_", 1)[0]
+    return int(prefix) if prefix.isdigit() else None
+
+
+def register_user_task(
+    task_id: Optional[str],
+    action_name: str,
+    message: Optional[Message] = None,
+) -> Optional[int]:
+    """Records active task metadata for a user so /active_task and /cancel_task can inspect/abort it."""
+    uid = _extract_user_id_from_task(task_id)
+    if uid is None:
+        return None
+    existing = USER_TASK_INFO.get(uid)
+    started_at = (
+        existing.get("started_at")
+        if existing and existing.get("task_id") == task_id
+        else time.time()
+    )
+    USER_TASK_INFO[uid] = {
+        "task_id": task_id,
+        "action_name": action_name,
+        "chat_id": getattr(getattr(message, "chat", None), "id", None),
+        "message_id": getattr(message, "id", None),
+        "started_at": started_at,
+    }
+    return uid
+
 AUDIO_EXTENSIONS = (
     ".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg",
     ".opus", ".wma", ".mka", ".alac", ".aiff", ".amr",
@@ -292,6 +328,7 @@ def create_progress_tracker(
     start_time = time.time()
     last_update_time = 0.0
     first_call = True
+    uid = register_user_task(task_id, action_name, message)
 
     # Auto-detect upload vs download if not explicitly provided
     if is_upload is None:
@@ -305,8 +342,9 @@ def create_progress_tracker(
         nonlocal last_update_time, first_call
 
         # 1. Check if user requested cancellation
-        if task_id and task_id in CANCELLED_TASKS:
-            ACTIVE_PROGRESS.pop(task_id, None)
+        if (task_id and task_id in CANCELLED_TASKS) or (uid is not None and uid not in USER_ACTIVE_TASKS):
+            if task_id:
+                ACTIVE_PROGRESS.pop(task_id, None)
             if client:
                 client.stop_transmission()
             raise StopTransmission
@@ -2104,6 +2142,7 @@ async def execute_ffmpeg_with_progress(
     start_time = time.time()
     last_update_time = 0.0
     first_call = True
+    uid = register_user_task(task_id, action_name, message)
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -2134,7 +2173,7 @@ async def execute_ffmpeg_with_progress(
 
     try:
         while True:
-            if task_id in CANCELLED_TASKS:
+            if (task_id and task_id in CANCELLED_TASKS) or (uid is not None and uid not in USER_ACTIVE_TASKS):
                 try:
                     proc.kill()
                 except Exception:

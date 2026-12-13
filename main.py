@@ -61,6 +61,7 @@ from helpers import (
     CANCELLED_TASKS,
     ACTIVE_PROGRESS,
     USER_ACTIVE_TASKS,
+    USER_TASK_INFO,
     parse_time_range,
     trim_audio_file,
     trim_audio_file_with_progress,
@@ -488,6 +489,8 @@ HELP_TEXT = """
 • `/showthumb` - View your current custom thumbnail
 • `/delthumb` - Delete your saved custom thumbnail
 • `/settings` - Configure media upload format (Audio/Video or File)
+• `/active_task` - Check your currently running task
+• `/cancel_task` - Cancel your currently running task
 
 💡 **How to use:**
 1. Send an **Audio** file (`.mp3`, `.m4a`, `.wav`, etc.) to open the **Audio Tools Menu**.
@@ -692,6 +695,114 @@ async def settings_command_handler(client: Client, message: Message):
     await message.reply_text(
         text=get_settings_text(settings),
         reply_markup=get_settings_keyboard(settings["upload_audio"], settings["upload_video"]),
+        quote=True,
+    )
+
+
+def _find_user_active_task_id(user_id: int) -> Optional[str]:
+    """Finds the active task_id for a user from USER_TASK_INFO or ACTIVE_PROGRESS."""
+    info = USER_TASK_INFO.get(user_id)
+    if info and info.get("task_id"):
+        return info["task_id"]
+    prefix = f"{user_id}_"
+    for tid in ACTIVE_PROGRESS:
+        if str(tid).startswith(prefix):
+            return str(tid)
+    return None
+
+
+@app.on_message(filters.command("active_task") & filters.private)
+async def active_task_command_handler(client: Client, message: Message):
+    """Handles the /active_task command to display the user's currently running task."""
+    user = message.from_user
+    user_id = user.id if user else 0
+    task_id = _find_user_active_task_id(user_id)
+
+    if user_id not in USER_ACTIVE_TASKS and not task_id:
+        USER_TASK_INFO.pop(user_id, None)
+        await message.reply_text(
+            "ℹ️ **No Active Task**\n\n"
+            "You do not have any active task running right now.",
+            quote=True,
+        )
+        return
+
+    info = USER_TASK_INFO.get(user_id, {})
+    progress = ACTIVE_PROGRESS.get(task_id) if task_id else None
+
+    if progress:
+        action_name = progress.get("action_name", info.get("action_name", "Processing media..."))
+        bar = progress.get("bar", "▱" * 10)
+        percent = progress.get("percent", 0.0)
+        elapsed = format_duration(int(progress.get("elapsed", 0)))
+        eta = format_duration(int(progress.get("eta", 0)))
+        text = (
+            "⚙️ **Active Task**\n\n"
+            f"📌 **Action:** {action_name}\n"
+            f"📊 **Progress:** `{bar}` **{percent:.1f}%**\n"
+            f"⏱️ **Elapsed:** `{elapsed}` | **ETA:** `{eta}`\n\n"
+            "Send /cancel_task to cancel this task."
+        )
+    else:
+        action_name = info.get("action_name", "Processing media...")
+        elapsed_sec = int(time.time() - info["started_at"]) if info.get("started_at") else 0
+        text = (
+            "⚙️ **Active Task**\n\n"
+            f"📌 **Action:** {action_name}\n"
+            "🔄 **Status:** Running...\n"
+            f"⏱️ **Elapsed:** `{format_duration(elapsed_sec)}`\n\n"
+            "Send /cancel_task to cancel this task."
+        )
+
+    await message.reply_text(text, quote=True)
+
+
+@app.on_message(filters.command("cancel_task") & filters.private)
+async def cancel_task_command_handler(client: Client, message: Message):
+    """Handles the /cancel_task command to cancel the user's currently running task."""
+    user = message.from_user
+    user_id = user.id if user else 0
+    task_id = _find_user_active_task_id(user_id)
+
+    if user_id not in USER_ACTIVE_TASKS and not task_id:
+        USER_TASK_INFO.pop(user_id, None)
+        await message.reply_text(
+            "ℹ️ **No Active Task**\n\n"
+            "You do not have any active task running right now.",
+            quote=True,
+        )
+        return
+
+    if task_id:
+        CANCELLED_TASKS.add(task_id)
+        ACTIVE_PROGRESS.pop(task_id, None)
+    USER_ACTIVE_TASKS.discard(user_id)
+    task_info = USER_TASK_INFO.pop(user_id, None)
+
+    back_kb = get_back_to_audio_keyboard()
+    if user_id in USER_STATES:
+        popped_state = USER_STATES.pop(user_id, None)
+        if popped_state:
+            popped_action = popped_state.get("action", "")
+            if popped_action.startswith("video"):
+                back_kb = get_back_to_video_keyboard()
+            if popped_state.get("temp_dir"):
+                shutil.rmtree(popped_state["temp_dir"], ignore_errors=True)
+
+    if task_info and task_info.get("chat_id") and task_info.get("message_id"):
+        try:
+            await client.edit_message_text(
+                chat_id=task_info["chat_id"],
+                message_id=task_info["message_id"],
+                text="🚫 **Process Cancelled!**\n\nThe operation was aborted by user.",
+                reply_markup=back_kb,
+            )
+        except Exception:
+            pass
+
+    await message.reply_text(
+        "🚫 **Task Cancelled!**\n\n"
+        "Your active task has been cancelled.",
         quote=True,
     )
 
@@ -950,6 +1061,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         CANCELLED_TASKS.add(task_id)
         ACTIVE_PROGRESS.pop(task_id, None)
         USER_ACTIVE_TASKS.discard(user.id if user else 0)
+        USER_TASK_INFO.pop(user.id if user else 0, None)
         back_kb = get_back_to_audio_keyboard()
         if user and user.id in USER_STATES:
             popped_state = USER_STATES.pop(user.id, None)
@@ -3942,7 +4054,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
     await query.answer()
 
 
-@app.on_message(filters.text & filters.private & ~filters.command(["start", "help", "about", "showthumb", "delthumb", "settings"]))
+@app.on_message(filters.text & filters.private & ~filters.command(["start", "help", "about", "showthumb", "delthumb", "settings", "active_task", "cancel_task"]))
 async def text_input_handler(client: Client, message: Message):
     """
     Handles user text inputs when waiting for audio rename, trimming intervals, or custom FFmpeg commands.
