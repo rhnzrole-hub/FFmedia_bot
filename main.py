@@ -105,6 +105,10 @@ from helpers import (
     MAX_BOT_UPLOAD_SIZE,
     MAX_PREMIUM_UPLOAD_SIZE,
     build_file_too_large_text,
+    extract_supported_url,
+    classify_downloaded_file,
+    download_from_link,
+    register_user_task,
 )
 from keyboards import (
     get_start_keyboard,
@@ -205,7 +209,8 @@ async def upload_media_result(
     force_document: bool = False,
     supports_streaming: bool = True,
     status_msg: Optional[Message] = None,
-) -> bool:
+    return_message: bool = False,
+):
     """
     Unified high-performance media uploader.
     - Files <= 2 GB: Uploaded directly to the user's private chat via bot token.
@@ -232,8 +237,9 @@ async def upload_media_result(
 
     # Normal upload (<= 2 GB): send directly to user via bot
     if out_size <= MAX_BOT_UPLOAD_SIZE:
+        sent_msg = None
         if media_type == "video" and not force_document:
-            await client.send_video(
+            sent_msg = await client.send_video(
                 chat_id=chat_id,
                 video=file_path,
                 caption=caption,
@@ -246,7 +252,7 @@ async def upload_media_result(
                 progress=progress,
             )
         elif media_type == "audio" and not force_document:
-            await client.send_audio(
+            sent_msg = await client.send_audio(
                 chat_id=chat_id,
                 audio=file_path,
                 caption=caption,
@@ -256,7 +262,7 @@ async def upload_media_result(
                 progress=progress,
             )
         else:
-            await client.send_document(
+            sent_msg = await client.send_document(
                 chat_id=chat_id,
                 document=file_path,
                 caption=caption,
@@ -270,7 +276,7 @@ async def upload_media_result(
                 await status_msg.delete()
             except Exception:
                 pass
-        return True
+        return sent_msg if return_message else True
 
     # Large file (> 2 GB, up to 4 GB): requires Premium user_client and DUMP_CHANNEL_ID
     if not is_premium_active:
@@ -345,8 +351,9 @@ async def upload_media_result(
 
     # Step A: Attempt server-side direct copy from Dump Channel to user private chat
     copied = False
+    copied_msg = None
     try:
-        await client.copy_message(
+        copied_msg = await client.copy_message(
             chat_id=chat_id,
             from_chat_id=dump_channel,
             message_id=sent_msg.id,
@@ -370,7 +377,7 @@ async def upload_media_result(
                 await status_msg.delete()
             except Exception:
                 pass
-        return True
+        return copied_msg if return_message else True
 
     # Step B: If direct copy is restricted by Telegram, provide channel post link & invite link
     channel_obj = None
@@ -432,7 +439,7 @@ async def upload_media_result(
             text=success_text,
             reply_markup=InlineKeyboardMarkup(buttons),
         )
-    return True
+    return None if return_message else True
 
 
 # In-memory dictionary for active user input states
@@ -1063,6 +1070,8 @@ async def callback_handler(client: Client, query: CallbackQuery):
         USER_ACTIVE_TASKS.discard(user.id if user else 0)
         USER_TASK_INFO.pop(user.id if user else 0, None)
         back_kb = get_back_to_audio_keyboard()
+        if user and task_id.startswith(f"{user.id}_url_"):
+            back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]])
         if user and user.id in USER_STATES:
             popped_state = USER_STATES.pop(user.id, None)
             if popped_state:
@@ -4054,15 +4063,184 @@ async def callback_handler(client: Client, query: CallbackQuery):
     await query.answer()
 
 
+async def handle_link_download(client: Client, message: Message, url: str):
+    """
+    Downloads media from a magnet/torrent or HTTP/HTTPS link, uploads it to Telegram,
+    and opens the Audio or Video management menu based on the detected media type.
+    """
+    user = message.from_user
+    user_id = user.id if user else 0
+    chat_id = message.chat.id
+
+    if user_id in USER_ACTIVE_TASKS:
+        await message.reply_text(
+            "⚠️ **You already have an active task running!**\n"
+            "Please wait for it to finish or cancel it first.",
+            quote=True,
+        )
+        return
+
+    task_id = f"{user_id}_url_{message.id}"
+    CANCELLED_TASKS.discard(task_id)
+
+    is_magnet = url.lower().startswith("magnet:") or url.lower().endswith(".torrent")
+    init_text = (
+        "🧲 **Magnet / Torrent Link Detected!**\n\n⏳ Connecting to peers and fetching metadata..."
+        if is_magnet
+        else "🔗 **Link Detected!**\n\n⏳ Preparing download..."
+    )
+    status_msg = await message.reply_text(
+        init_text,
+        reply_markup=get_cancel_process_keyboard(task_id),
+        quote=True,
+    )
+
+    temp_dir = os.path.join(DOWNLOADS_DIR, f"{user_id}_link_{int(time.time())}")
+    os.makedirs(temp_dir, exist_ok=True)
+    USER_ACTIVE_TASKS.add(user_id)
+    register_user_task(
+        task_id,
+        "🧲 **Downloading Torrent / Magnet...**" if is_magnet else "📥 **Downloading Media from Link...**",
+        status_msg,
+    )
+
+    close_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]])
+
+    try:
+        downloaded_path, err_msg = await download_from_link(
+            url=url,
+            output_dir=temp_dir,
+            status_message=status_msg,
+            task_id=task_id,
+        )
+
+        if task_id in CANCELLED_TASKS or err_msg == "CANCELLED":
+            return
+
+        if err_msg or not downloaded_path or not os.path.exists(downloaded_path):
+            await status_msg.edit_text(
+                err_msg or "❌ **Failed to download media from the provided link.**",
+                reply_markup=close_kb,
+            )
+            return
+
+        out_size = os.path.getsize(downloaded_path)
+        is_premium_active = bool(user_client and getattr(user_client, "is_connected", False))
+        if out_size > get_effective_max_upload_size():
+            await status_msg.edit_text(
+                text=build_file_too_large_text(out_size, is_premium_active),
+                reply_markup=close_kb,
+            )
+            return
+
+        media_type = classify_downloaded_file(downloaded_path)
+        file_name = os.path.basename(downloaded_path)
+        settings = get_user_settings(user_id)
+        force_document = (
+            (media_type == "audio" and settings.get("upload_audio") == "file")
+            or (media_type == "video" and settings.get("upload_video") == "file")
+        )
+
+        duration = int(get_media_duration(downloaded_path) or 0) if media_type in ("audio", "video") else 0
+        width, height = (0, 0)
+        if media_type == "video":
+            width, height = get_video_dimensions(downloaded_path)
+
+        custom_thumb = get_user_thumbnail(user_id)
+        uploader = get_uploader_client(out_size)
+        tracker_up = ProgressTracker(
+            client=uploader,
+            message=status_msg,
+            task_id=task_id,
+            action_name="📤 **Uploading Downloaded Media...**",
+            interval=8.0,
+            is_upload=True,
+        )
+
+        try:
+            await status_msg.edit_text(
+                f"📤 **Uploading {media_type.title()}...**\n\n• **File:** `{file_name}`\n• **Size:** `{humanbytes(out_size)}`",
+                reply_markup=get_cancel_process_keyboard(task_id),
+            )
+        except Exception:
+            pass
+
+        sent_msg = await upload_media_result(
+            client=client,
+            chat_id=chat_id,
+            file_path=downloaded_path,
+            file_name=file_name,
+            media_type=media_type,
+            caption=f"`{file_name}`",
+            thumb=custom_thumb,
+            duration=duration,
+            width=width,
+            height=height,
+            progress=tracker_up,
+            force_document=force_document,
+            supports_streaming=(media_type == "video"),
+            status_msg=status_msg,
+            return_message=True,
+        )
+
+        if task_id in CANCELLED_TASKS:
+            return
+
+        if sent_msg and isinstance(sent_msg, Message):
+            detected_type, _ = detect_media(sent_msg)
+            menu_type = detected_type if detected_type in ("audio", "video", "file") else media_type
+
+            if menu_type == "audio":
+                await sent_msg.reply_text(
+                    text=build_audio_menu_text(sent_msg),
+                    reply_markup=get_audio_keyboard(),
+                    quote=True,
+                )
+            elif menu_type == "video":
+                await sent_msg.reply_text(
+                    text=build_video_menu_text(sent_msg),
+                    reply_markup=get_video_keyboard(),
+                    quote=True,
+                )
+            else:
+                await sent_msg.reply_text(
+                    text=build_file_menu_text(sent_msg),
+                    reply_markup=get_file_keyboard(),
+                    quote=True,
+                )
+
+    except StopTransmission:
+        logger.info(f"Link task {task_id} stopped by user.")
+    except Exception as e:
+        logger.error(f"Error in handle_link_download: {e}", exc_info=True)
+        try:
+            await status_msg.edit_text(
+                f"❌ **Link Processing Error:** `{str(e)[:400]}`",
+                reply_markup=close_kb,
+            )
+        except Exception:
+            pass
+    finally:
+        USER_ACTIVE_TASKS.discard(user_id)
+        USER_TASK_INFO.pop(user_id, None)
+        ACTIVE_PROGRESS.pop(task_id, None)
+        CANCELLED_TASKS.discard(task_id)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 @app.on_message(filters.text & filters.private & ~filters.command(["start", "help", "about", "showthumb", "delthumb", "settings", "active_task", "cancel_task"]))
 async def text_input_handler(client: Client, message: Message):
     """
     Handles user text inputs when waiting for audio rename, trimming intervals, or custom FFmpeg commands.
+    Also detects magnet / HTTP(S) links when not in an active prompt state.
     Maintains Single-Message navigation by updating the original menu message.
     """
     user = message.from_user
     user_id = user.id if user else 0
     if user_id not in USER_STATES:
+        url = extract_supported_url(message.text or "")
+        if url:
+            await handle_link_download(client, message, url)
         return
 
     if user_id in USER_ACTIVE_TASKS:

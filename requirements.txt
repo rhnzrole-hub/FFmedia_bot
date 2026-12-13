@@ -3,3 +3,4 @@ tgcrypto>=1.2.5
 pycryptodome>=3.20.0
 python-dotenv>=1.0.0
 mutagen>=1.48.0
+yt-dlp>=2025.1.0

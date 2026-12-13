@@ -3,6 +3,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import sys
 import time
 import subprocess
 import logging
@@ -2470,6 +2472,483 @@ def get_settings_text(settings: dict) -> str:
         f"• **Video Upload:** `{video_status}`\n\n"
         "Tap a button below to toggle between standard media and file format:"
     )
+
+
+# ==============================================================================
+# LINK & MAGNET DOWNLOADER (aria2c + yt-dlp)
+# ==============================================================================
+
+_MAGNET_RE = re.compile(r"(magnet:\?[^\s]+)", re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r"(https?://[^\s]+)", re.IGNORECASE)
+_SIZE_UNIT_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?i?B)\s*$", re.IGNORECASE)
+_YTDLP_PROGRESS_RE = re.compile(
+    r"\[download\]\s+([0-9]+(?:\.[0-9]+)?)%\s+of\s+~?\s*([0-9]+(?:\.[0-9]+)?[KMGT]?i?B)"
+    r"(?:\s+at\s+([0-9]+(?:\.[0-9]+)?[KMGT]?i?B)/s)?(?:\s+ETA\s+([0-9:]+))?",
+    re.IGNORECASE,
+)
+_ARIA2_PROGRESS_RE = re.compile(
+    r"\[#\S+\s+([0-9]+(?:\.[0-9]+)?[KMGT]?i?B)/([0-9]+(?:\.[0-9]+)?[KMGT]?i?B)\(([0-9]+)%\)"
+    r".*?DL:([0-9]+(?:\.[0-9]+)?[KMGT]?i?B)(?:\s+ETA:([0-9dhms]+))?",
+    re.IGNORECASE,
+)
+
+
+def extract_supported_url(text: str) -> Optional[str]:
+    """Extracts the first magnet link or HTTP/HTTPS URL from a text message."""
+    if not text:
+        return None
+    m = _MAGNET_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    m = _HTTP_URL_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def _parse_size_to_bytes(size_str: str) -> int:
+    """Converts human size strings like '120.5MiB' or '2.5GB' into bytes."""
+    if not size_str:
+        return 0
+    m = _SIZE_UNIT_RE.match(size_str)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    multipliers = {
+        "b": 1,
+        "kb": 1000,
+        "kib": 1024,
+        "mb": 1000 ** 2,
+        "mib": 1024 ** 2,
+        "gb": 1000 ** 3,
+        "gib": 1024 ** 3,
+        "tb": 1000 ** 4,
+        "tib": 1024 ** 4,
+    }
+    return int(val * multipliers.get(unit, 1))
+
+
+def _parse_eta_to_seconds(eta_str: str) -> int:
+    """Converts ETA strings like '01:23', '1h2m3s', or '35s' into seconds."""
+    if not eta_str:
+        return 0
+    if ":" in eta_str:
+        parts = eta_str.strip().split(":")
+        try:
+            nums = [int(p) for p in parts]
+            if len(nums) == 2:
+                return nums[0] * 60 + nums[1]
+            if len(nums) == 3:
+                return nums[0] * 3600 + nums[1] * 60 + nums[2]
+        except ValueError:
+            return 0
+    total_sec = 0
+    for val, unit in re.findall(r"(\d+)([dhms])", eta_str.lower()):
+        n = int(val)
+        if unit == "d":
+            total_sec += n * 86400
+        elif unit == "h":
+            total_sec += n * 3600
+        elif unit == "m":
+            total_sec += n * 60
+        elif unit == "s":
+            total_sec += n
+    return total_sec
+
+
+def _find_aria2c_binary() -> Optional[str]:
+    """Finds aria2c executable in PATH or local bin directory."""
+    found = shutil.which("aria2c")
+    if found:
+        return found
+    local_win = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "aria2c.exe")
+    if os.path.exists(local_win):
+        return local_win
+    local_nix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "aria2c")
+    if os.path.exists(local_nix):
+        return local_nix
+    return None
+
+
+def _find_downloaded_file(output_dir: str) -> Optional[str]:
+    """
+    Finds the primary downloaded file in output_dir.
+    Prefers the largest video or audio file; falls back to the largest non-control file.
+    """
+    media_candidates = []
+    other_candidates = []
+    for root, _, files in os.walk(output_dir):
+        for fname in files:
+            lower = fname.lower()
+            if lower.endswith((".aria2", ".part", ".ytdl", ".torrent")):
+                continue
+            fpath = os.path.join(root, fname)
+            if not os.path.isfile(fpath):
+                continue
+            size = os.path.getsize(fpath)
+            if size <= 0:
+                continue
+            ext = os.path.splitext(lower)[1]
+            if ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
+                media_candidates.append((size, fpath))
+            else:
+                other_candidates.append((size, fpath))
+
+    if media_candidates:
+        media_candidates.sort(key=lambda x: x[0], reverse=True)
+        return media_candidates[0][1]
+    if other_candidates:
+        other_candidates.sort(key=lambda x: x[0], reverse=True)
+        return other_candidates[0][1]
+    return None
+
+
+def classify_downloaded_file(file_path: str) -> str:
+    """
+    Classifies a local file as 'video', 'audio', or 'file' using ffprobe and file extension.
+    Ignores embedded cover art (attached_pic) when checking for video streams.
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+    has_video = False
+    has_audio = False
+
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "stream=codec_type,disposition",
+                "-of", "json",
+                file_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+        )
+        if res.returncode == 0 and res.stdout:
+            data = json.loads(res.stdout)
+            for stream in data.get("streams", []):
+                ctype = stream.get("codec_type")
+                is_cover = stream.get("disposition", {}).get("attached_pic") == 1
+                if ctype == "video" and not is_cover:
+                    has_video = True
+                elif ctype == "audio":
+                    has_audio = True
+    except Exception as e:
+        logger.warning(f"ffprobe classification fallback for {file_path}: {e}")
+
+    if has_video and ext not in AUDIO_EXTENSIONS:
+        return "video"
+    if ext in AUDIO_EXTENSIONS or (has_audio and not has_video):
+        return "audio"
+    if ext in VIDEO_EXTENSIONS or has_video:
+        return "video"
+    return "file"
+
+
+async def _update_link_progress(
+    status_message: Message,
+    task_id: str,
+    action_name: str,
+    current: int,
+    total: int,
+    speed: float,
+    eta: float,
+    elapsed: float,
+    percent: float,
+):
+    """Updates ACTIVE_PROGRESS and edits the Telegram status message."""
+    completed_blocks = min(10, max(0, int(percent / 10)))
+    bar = "▰" * completed_blocks + "▱" * (10 - completed_blocks)
+
+    ACTIVE_PROGRESS[task_id] = {
+        "action_name": action_name,
+        "label": "Downloaded",
+        "current": current,
+        "total": total,
+        "speed": speed,
+        "eta": eta,
+        "elapsed": elapsed,
+        "percent": percent,
+        "bar": bar,
+    }
+
+    text = format_progress_text(
+        action_name=action_name,
+        label="Downloaded",
+        current=current,
+        total=total,
+        speed=speed,
+        eta=eta,
+        elapsed=elapsed,
+        percent=percent,
+        bar=bar,
+    )
+    try:
+        await status_message.edit_text(text, reply_markup=get_cancel_process_keyboard(task_id))
+    except Exception:
+        pass
+
+
+async def _run_aria2c_download(
+    url: str,
+    output_dir: str,
+    status_message: Message,
+    task_id: str,
+    action_name: str = "📥 **Downloading via aria2c...**",
+    interval: float = 8.0,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Downloads a magnet/torrent or direct HTTP/HTTPS URL using aria2c with live progress."""
+    aria2c_bin = _find_aria2c_binary()
+    if not aria2c_bin:
+        return None, (
+            "❌ **aria2c is not installed on the server!**\n\n"
+            "To download magnet/torrent links, please install `aria2` "
+            "(e.g. `sudo apt install aria2` on Linux) and restart the bot."
+        )
+
+    uid = register_user_task(task_id, action_name, status_message)
+    cmd = [
+        aria2c_bin,
+        "--seed-time=0",
+        "--bt-stop-timeout=180",
+        "--summary-interval=2",
+        "--console-log-level=notice",
+        "--download-result=hide",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--max-connection-per-server=8",
+        "--split=8",
+        f"--dir={output_dir}",
+        url,
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+
+    start_time = time.time()
+    last_update_time = 0.0
+    last_lines = []
+
+    try:
+        while True:
+            if (task_id and task_id in CANCELLED_TASKS) or (uid is not None and uid not in USER_ACTIVE_TASKS):
+                proc.kill()
+                await proc.wait()
+                ACTIVE_PROGRESS.pop(task_id, None)
+                return None, "CANCELLED"
+
+            try:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if proc.returncode is not None:
+                    break
+                continue
+
+            if not raw_line:
+                break
+
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+            last_lines.append(line)
+            if len(last_lines) > 15:
+                last_lines.pop(0)
+
+            m = _ARIA2_PROGRESS_RE.search(line)
+            if m:
+                current = _parse_size_to_bytes(m.group(1))
+                total = _parse_size_to_bytes(m.group(2))
+                percent = float(m.group(3))
+                speed = float(_parse_size_to_bytes(m.group(4)))
+                eta = float(_parse_eta_to_seconds(m.group(5) or ""))
+                now = time.time()
+                elapsed = now - start_time
+
+                if (now - last_update_time) >= interval or percent >= 100.0:
+                    last_update_time = now
+                    await _update_link_progress(
+                        status_message, task_id, action_name,
+                        current, total, speed, eta, elapsed, percent,
+                    )
+
+        returncode = await proc.wait()
+        ACTIVE_PROGRESS.pop(task_id, None)
+
+        if (task_id and task_id in CANCELLED_TASKS) or (uid is not None and uid not in USER_ACTIVE_TASKS):
+            return None, "CANCELLED"
+
+        if returncode != 0:
+            err_tail = "\n".join(last_lines[-5:]) if last_lines else f"Exit code {returncode}"
+            return None, f"❌ **Download Failed (aria2c)**\n\n```\n{err_tail[:800]}\n```"
+
+        downloaded = _find_downloaded_file(output_dir)
+        if not downloaded:
+            return None, "❌ **Download finished, but no output file was found!**"
+        return downloaded, None
+    except Exception as e:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        ACTIVE_PROGRESS.pop(task_id, None)
+        return None, f"❌ **Download Error:** `{str(e)[:300]}`"
+
+
+async def _run_ytdlp_download(
+    url: str,
+    output_dir: str,
+    status_message: Message,
+    task_id: str,
+    action_name: str = "📥 **Downloading Media from Link...**",
+    interval: float = 8.0,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Downloads media from HTTP/HTTPS URL using yt-dlp with live progress."""
+    uid = register_user_task(task_id, action_name, status_message)
+    output_tmpl = os.path.join(output_dir, "%(title).120B.%(ext)s")
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist",
+        "--newline",
+        "--no-warnings",
+        "--merge-output-format", "mp4",
+        "-o", output_tmpl,
+        url,
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+
+    start_time = time.time()
+    last_update_time = 0.0
+    last_lines = []
+
+    try:
+        while True:
+            if (task_id and task_id in CANCELLED_TASKS) or (uid is not None and uid not in USER_ACTIVE_TASKS):
+                proc.kill()
+                await proc.wait()
+                ACTIVE_PROGRESS.pop(task_id, None)
+                return None, "CANCELLED"
+
+            try:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if proc.returncode is not None:
+                    break
+                continue
+
+            if not raw_line:
+                break
+
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+            last_lines.append(line)
+            if len(last_lines) > 15:
+                last_lines.pop(0)
+
+            m = _YTDLP_PROGRESS_RE.search(line)
+            if m:
+                percent = float(m.group(1))
+                total = _parse_size_to_bytes(m.group(2))
+                current = int(total * (percent / 100.0)) if total else 0
+                speed = float(_parse_size_to_bytes(m.group(3) or ""))
+                eta = float(_parse_eta_to_seconds(m.group(4) or ""))
+                now = time.time()
+                elapsed = now - start_time
+
+                if (now - last_update_time) >= interval or percent >= 100.0:
+                    last_update_time = now
+                    await _update_link_progress(
+                        status_message, task_id, action_name,
+                        current, total, speed, eta, elapsed, percent,
+                    )
+
+        returncode = await proc.wait()
+        ACTIVE_PROGRESS.pop(task_id, None)
+
+        if (task_id and task_id in CANCELLED_TASKS) or (uid is not None and uid not in USER_ACTIVE_TASKS):
+            return None, "CANCELLED"
+
+        if returncode != 0:
+            err_tail = "\n".join(last_lines[-5:]) if last_lines else f"Exit code {returncode}"
+            return None, err_tail
+
+        downloaded = _find_downloaded_file(output_dir)
+        if not downloaded:
+            return None, "No output file produced by yt-dlp."
+        return downloaded, None
+    except Exception as e:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        ACTIVE_PROGRESS.pop(task_id, None)
+        return None, str(e)
+
+
+async def download_from_link(
+    url: str,
+    output_dir: str,
+    status_message: Message,
+    task_id: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Unified link downloader:
+    - Magnet / .torrent links -> aria2c
+    - HTTP / HTTPS links -> yt-dlp first, falling back to aria2c for direct files
+    Returns (downloaded_file_path, error_message).
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    lower_url = url.lower()
+
+    if lower_url.startswith("magnet:") or lower_url.endswith(".torrent"):
+        return await _run_aria2c_download(
+            url=url,
+            output_dir=output_dir,
+            status_message=status_message,
+            task_id=task_id,
+            action_name="🧲 **Downloading Torrent / Magnet...**",
+        )
+
+    # HTTP/HTTPS: try yt-dlp first
+    downloaded, err = await _run_ytdlp_download(
+        url=url,
+        output_dir=output_dir,
+        status_message=status_message,
+        task_id=task_id,
+    )
+    if downloaded:
+        return downloaded, None
+    if err == "CANCELLED":
+        return None, "CANCELLED"
+
+    # Fallback to aria2c for direct file URLs if available
+    if _find_aria2c_binary():
+        downloaded2, err2 = await _run_aria2c_download(
+            url=url,
+            output_dir=output_dir,
+            status_message=status_message,
+            task_id=task_id,
+            action_name="📥 **Downloading Direct Link...**",
+        )
+        if downloaded2:
+            return downloaded2, None
+        if err2 == "CANCELLED":
+            return None, "CANCELLED"
+        return None, err2
+
+    return None, f"❌ **Download Failed!**\n\n```\n{str(err)[:800]}\n```"
+
 
 
 
