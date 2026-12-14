@@ -1,5 +1,7 @@
 import asyncio
 import json
+import math
+import mimetypes
 import os
 import re
 import shlex
@@ -9,6 +11,7 @@ import time
 import subprocess
 import logging
 import sqlite3
+from types import SimpleNamespace
 from typing import Tuple, Optional
 import mutagen
 from hydrogram.types import Message
@@ -30,6 +33,71 @@ USER_ACTIVE_TASKS: set = set()
 
 # Metadata for each user's currently active task (used by /active_task and /cancel_task)
 USER_TASK_INFO: dict = {}
+
+# Registry for locally downloaded files (e.g. from magnet/HTTP links) mapped by (chat_id, msg_id)
+LOCAL_MEDIA_STORE: dict = {}
+
+
+class LocalMediaProxy:
+    """
+    Lightweight proxy mimicking a Hydrogram Message with media attributes,
+    allowing all existing menu handlers and FFmpeg/FFprobe tools to operate
+    directly on a locally downloaded file before uploading to Telegram.
+    """
+
+    def __init__(
+        self,
+        chat_id: int,
+        msg_id: int,
+        file_path: str,
+        temp_dir: str,
+        media_type: str,
+        file_name: str,
+        file_size: int,
+        duration: int = 0,
+        width: int = 0,
+        height: int = 0,
+        mime_type: str = "application/octet-stream",
+    ):
+        self.id = msg_id
+        self.chat = SimpleNamespace(id=chat_id)
+        self.local_file_path = file_path
+        self.temp_dir = temp_dir
+        self.media_type = media_type
+        self.audio = None
+        self.voice = None
+        self.video = None
+        self.animation = None
+        self.video_note = None
+        self.document = None
+
+        if media_type == "audio":
+            self.audio = SimpleNamespace(
+                file_id=f"local:{chat_id}:{msg_id}",
+                file_name=file_name,
+                file_size=file_size,
+                duration=duration,
+                mime_type=mime_type or "audio/mpeg",
+                performer="Downloaded Audio",
+                title=os.path.splitext(file_name)[0],
+            )
+        elif media_type == "video":
+            self.video = SimpleNamespace(
+                file_id=f"local:{chat_id}:{msg_id}",
+                file_name=file_name,
+                file_size=file_size,
+                duration=duration,
+                width=width,
+                height=height,
+                mime_type=mime_type or "video/mp4",
+            )
+        else:
+            self.document = SimpleNamespace(
+                file_id=f"local:{chat_id}:{msg_id}",
+                file_name=file_name,
+                file_size=file_size,
+                mime_type=mime_type or "application/octet-stream",
+            )
 
 
 def _extract_user_id_from_task(task_id: Optional[str]) -> Optional[int]:
@@ -106,6 +174,13 @@ def detect_media(message: Message) -> Tuple[str, dict]:
         type_str: 'audio' | 'video' | 'file'
         info: dict with file_name, file_size, duration, mime_type, file_id
     """
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    msg_id = getattr(message, "id", None)
+    if chat_id and msg_id and (chat_id, msg_id) in LOCAL_MEDIA_STORE:
+        proxy = LOCAL_MEDIA_STORE[(chat_id, msg_id)]
+        if os.path.exists(proxy.local_file_path):
+            message = proxy
+
     # 1. Native Audio or Voice
     if message.audio:
         audio = message.audio
@@ -417,8 +492,34 @@ async def download_media_with_retry(
 ) -> Optional[str]:
     """
     Downloads media from Telegram with retry logic and exponential backoff.
-    Prevents failed downloads due to transient DC network congestion or socket drops.
+    If the message refers to a locally downloaded file in LOCAL_MEDIA_STORE,
+    links/copies it directly without any Telegram network download.
     """
+    local_src = getattr(message, "local_file_path", None)
+    if not local_src:
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        msg_id = getattr(message, "id", None)
+        if chat_id and msg_id and (chat_id, msg_id) in LOCAL_MEDIA_STORE:
+            local_src = LOCAL_MEDIA_STORE[(chat_id, msg_id)].local_file_path
+
+    if local_src and os.path.exists(local_src):
+        if file_name.endswith(("/", "\\")) or os.path.isdir(file_name):
+            os.makedirs(file_name, exist_ok=True)
+            dst = os.path.join(file_name, os.path.basename(local_src))
+        else:
+            parent = os.path.dirname(file_name)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            dst = file_name
+        if os.path.abspath(local_src) != os.path.abspath(dst):
+            if os.path.exists(dst):
+                os.remove(dst)
+            try:
+                os.link(local_src, dst)
+            except OSError:
+                shutil.copy2(local_src, dst)
+        return dst
+
     for attempt in range(1, max_attempts + 1):
         try:
             downloaded = await client.download_media(
@@ -2948,6 +3049,126 @@ async def download_from_link(
         return None, err2
 
     return None, f"❌ **Download Failed!**\n\n```\n{str(err)[:800]}\n```"
+
+
+def create_local_media_proxy(
+    chat_id: int,
+    msg_id: int,
+    file_path: str,
+    temp_dir: str,
+    media_type: str,
+) -> LocalMediaProxy:
+    """Registers a locally downloaded file in LOCAL_MEDIA_STORE and returns its proxy."""
+    file_name = os.path.basename(file_path)
+    file_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+    mime_type, _ = mimetypes.guess_type(file_name)
+    duration = int(get_media_duration(file_path) or 0) if media_type in ("audio", "video") else 0
+    width, height = (0, 0)
+    if media_type == "video":
+        width, height = get_video_dimensions(file_path)
+
+    proxy = LocalMediaProxy(
+        chat_id=chat_id,
+        msg_id=msg_id,
+        file_path=file_path,
+        temp_dir=temp_dir,
+        media_type=media_type,
+        file_name=file_name,
+        file_size=file_size,
+        duration=duration,
+        width=width,
+        height=height,
+        mime_type=mime_type or ("video/mp4" if media_type == "video" else "audio/mpeg" if media_type == "audio" else "application/octet-stream"),
+    )
+    LOCAL_MEDIA_STORE[(chat_id, msg_id)] = proxy
+    return proxy
+
+
+def split_large_file_for_upload(
+    file_path: str,
+    media_type: str,
+    max_part_bytes: int,
+    out_dir: str,
+) -> list:
+    """
+    Splits a file exceeding max_part_bytes into parts <= max_part_bytes.
+    - For video/audio: tries FFmpeg stream-copy segmenting so each part is playable.
+    - Fallback / generic files: splits into binary .part001, .part002, ... chunks.
+    Returns list of tuples: (part_path, part_media_type, force_document).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    total_size = os.path.getsize(file_path)
+    target_part_bytes = max(10 * 1024 * 1024, int(max_part_bytes * 0.90))
+    base_name = os.path.basename(file_path)
+    stem, ext = os.path.splitext(base_name)
+
+    if media_type in ("video", "audio"):
+        duration = get_media_duration(file_path)
+        if duration and duration > 1:
+            num_parts = max(2, math.ceil(total_size / target_part_bytes))
+            segment_time = max(1, int(duration / num_parts))
+            pattern = os.path.join(out_dir, f"{stem}_part%03d{ext or ('.mp4' if media_type == 'video' else '.mp3')}")
+
+            for map_args in (["-map", "0"], ["-map", "0:v?", "-map", "0:a?"]):
+                # Clean any partial files from previous attempt
+                for f in os.listdir(out_dir):
+                    try:
+                        os.remove(os.path.join(out_dir, f))
+                    except OSError:
+                        pass
+
+                cmd = [
+                    "ffmpeg", "-y", "-i", file_path,
+                    "-c", "copy",
+                    *map_args,
+                    "-f", "segment",
+                    "-segment_time", str(segment_time),
+                    "-reset_timestamps", "1",
+                    pattern,
+                ]
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if res.returncode == 0:
+                    parts = sorted(
+                        os.path.join(out_dir, f)
+                        for f in os.listdir(out_dir)
+                        if os.path.isfile(os.path.join(out_dir, f)) and os.path.getsize(os.path.join(out_dir, f)) > 0
+                    )
+                    if parts and all(os.path.getsize(p) <= max_part_bytes for p in parts):
+                        return [(p, media_type, False) for p in parts]
+
+            # Clean failed/oversized ffmpeg segments before binary fallback
+            for f in os.listdir(out_dir):
+                try:
+                    os.remove(os.path.join(out_dir, f))
+                except OSError:
+                    pass
+
+    # Binary chunk split fallback (works for any file type)
+    chunk_buf = 8 * 1024 * 1024
+    parts = []
+    part_idx = 1
+    with open(file_path, "rb") as src:
+        while True:
+            part_path = os.path.join(out_dir, f"{base_name}.part{part_idx:03d}")
+            written = 0
+            with open(part_path, "wb") as dst:
+                while written < target_part_bytes:
+                    to_read = min(chunk_buf, target_part_bytes - written)
+                    data = src.read(to_read)
+                    if not data:
+                        break
+                    dst.write(data)
+                    written += len(data)
+            if written == 0:
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+                break
+            parts.append((part_path, "file", True))
+            part_idx += 1
+
+    return parts
 
 
 

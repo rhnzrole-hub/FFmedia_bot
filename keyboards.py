@@ -25,7 +25,7 @@ def get_back_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def get_audio_keyboard() -> InlineKeyboardMarkup:
+def get_audio_keyboard(is_local: bool = False) -> InlineKeyboardMarkup:
     """
     Returns the Audio Management Menu keyboard.
     - Audio rename
@@ -34,27 +34,27 @@ def get_audio_keyboard() -> InlineKeyboardMarkup:
     - Remove Metadata Title
     - FFmpeg command
     - FFprobe info
+    - Upload to Telegram (when opened from a downloaded link)
     - Close Menu
     """
-    return InlineKeyboardMarkup(
+    rows = [
         [
-            [
-                InlineKeyboardButton("✏️ Audio Rename", callback_data="audio_rename"),
-                InlineKeyboardButton("🔀 Audio Merger", callback_data="audio_merger"),
-            ],
-            [
-                InlineKeyboardButton("✂️ Audio Trimmer", callback_data="audio_trimmer"),
-                InlineKeyboardButton("🏷️ Remove Metadata Title", callback_data="audio_rm_title"),
-            ],
-            [
-                InlineKeyboardButton("💻 FFmpeg Command", callback_data="audio_ffmpeg"),
-                InlineKeyboardButton("🔍 FFprobe Info", callback_data="audio_ffprobe"),
-            ],
-            [
-                InlineKeyboardButton("❌ Close Menu", callback_data="close_menu"),
-            ],
-        ]
-    )
+            InlineKeyboardButton("✏️ Audio Rename", callback_data="audio_rename"),
+            InlineKeyboardButton("🔀 Audio Merger", callback_data="audio_merger"),
+        ],
+        [
+            InlineKeyboardButton("✂️ Audio Trimmer", callback_data="audio_trimmer"),
+            InlineKeyboardButton("🏷️ Remove Metadata Title", callback_data="audio_rm_title"),
+        ],
+        [
+            InlineKeyboardButton("💻 FFmpeg Command", callback_data="audio_ffmpeg"),
+            InlineKeyboardButton("🔍 FFprobe Info", callback_data="audio_ffprobe"),
+        ],
+    ]
+    if is_local:
+        rows.append([InlineKeyboardButton("📤 Upload to Telegram", callback_data="local_upload")])
+    rows.append([InlineKeyboardButton("❌ Close Menu", callback_data="close_menu")])
+    return InlineKeyboardMarkup(rows)
 
 
 def get_audio_trimmer_keyboard() -> InlineKeyboardMarkup:
@@ -162,7 +162,7 @@ def get_back_to_video_trimmer_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def get_video_keyboard() -> InlineKeyboardMarkup:
+def get_video_keyboard(is_local: bool = False) -> InlineKeyboardMarkup:
     """
     Returns the Video Management Menu keyboard.
     - Video Rename
@@ -174,35 +174,35 @@ def get_video_keyboard() -> InlineKeyboardMarkup:
     - Video Merger
     - FFmpeg Command
     - FFprobe Info
+    - Upload to Telegram (when opened from a downloaded link)
     - Close Menu
     """
-    return InlineKeyboardMarkup(
+    rows = [
         [
-            [
-                InlineKeyboardButton("✏️ Video Rename", callback_data="video_rename"),
-                InlineKeyboardButton("🏷️ Metadata Editor", callback_data="video_metadata"),
-            ],
-            [
-                InlineKeyboardButton("🗑️ Stream Remover", callback_data="video_stream_remover"),
-                InlineKeyboardButton("📤 Stream Extractor", callback_data="video_stream_extractor"),
-            ],
-            [
-                InlineKeyboardButton("🎵 Merge Audio", callback_data="video_merge_audio"),
-                InlineKeyboardButton("✂️ Video Trimmer", callback_data="video_trimmer"),
-            ],
-            [
-                InlineKeyboardButton("🔀 Video Merger", callback_data="video_merger"),
-                InlineKeyboardButton("💬 Subtitle Merger", callback_data="video_merge_subtitle"),
-            ],
-            [
-                InlineKeyboardButton("💻 FFmpeg Command", callback_data="video_ffmpeg"),
-                InlineKeyboardButton("🔍 FFprobe Info", callback_data="video_ffprobe"),
-            ],
-            [
-                InlineKeyboardButton("❌ Close Menu", callback_data="close_menu"),
-            ],
-        ]
-    )
+            InlineKeyboardButton("✏️ Video Rename", callback_data="video_rename"),
+            InlineKeyboardButton("🏷️ Metadata Editor", callback_data="video_metadata"),
+        ],
+        [
+            InlineKeyboardButton("🗑️ Stream Remover", callback_data="video_stream_remover"),
+            InlineKeyboardButton("📤 Stream Extractor", callback_data="video_stream_extractor"),
+        ],
+        [
+            InlineKeyboardButton("🎵 Merge Audio", callback_data="video_merge_audio"),
+            InlineKeyboardButton("✂️ Video Trimmer", callback_data="video_trimmer"),
+        ],
+        [
+            InlineKeyboardButton("🔀 Video Merger", callback_data="video_merger"),
+            InlineKeyboardButton("💬 Subtitle Merger", callback_data="video_merge_subtitle"),
+        ],
+        [
+            InlineKeyboardButton("💻 FFmpeg Command", callback_data="video_ffmpeg"),
+            InlineKeyboardButton("🔍 FFprobe Info", callback_data="video_ffprobe"),
+        ],
+    ]
+    if is_local:
+        rows.append([InlineKeyboardButton("📤 Upload to Telegram", callback_data="local_upload")])
+    rows.append([InlineKeyboardButton("❌ Close Menu", callback_data="close_menu")])
+    return InlineKeyboardMarkup(rows)
 
 
 def get_back_to_video_keyboard() -> InlineKeyboardMarkup:
@@ -466,22 +466,21 @@ def get_stream_extractor_keyboard(streams: list, selected_indices: set) -> Inlin
     return InlineKeyboardMarkup(buttons)
 
 
-def get_file_keyboard() -> InlineKeyboardMarkup:
+def get_file_keyboard(is_local: bool = False) -> InlineKeyboardMarkup:
     """Returns the File/Document Management Menu keyboard."""
-    return InlineKeyboardMarkup(
+    rows = [
         [
-            [
-                InlineKeyboardButton("✏️ File Rename", callback_data="file_rename"),
-            ],
-            [
-                InlineKeyboardButton("🎬 Treat as Video", callback_data="file_as_video"),
-                InlineKeyboardButton("🎵 Treat as Audio", callback_data="file_as_audio"),
-            ],
-            [
-                InlineKeyboardButton("❌ Close Menu", callback_data="close_menu"),
-            ],
-        ]
-    )
+            InlineKeyboardButton("✏️ File Rename", callback_data="file_rename"),
+        ],
+        [
+            InlineKeyboardButton("🎬 Treat as Video", callback_data="file_as_video"),
+            InlineKeyboardButton("🎵 Treat as Audio", callback_data="file_as_audio"),
+        ],
+    ]
+    if is_local:
+        rows.append([InlineKeyboardButton("📤 Upload to Telegram", callback_data="local_upload")])
+    rows.append([InlineKeyboardButton("❌ Close Menu", callback_data="close_menu")])
+    return InlineKeyboardMarkup(rows)
 
 
 def get_back_to_file_keyboard() -> InlineKeyboardMarkup:

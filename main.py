@@ -109,6 +109,9 @@ from helpers import (
     classify_downloaded_file,
     download_from_link,
     register_user_task,
+    LOCAL_MEDIA_STORE,
+    create_local_media_proxy,
+    split_large_file_for_upload,
 )
 from keyboards import (
     get_start_keyboard,
@@ -210,12 +213,15 @@ async def upload_media_result(
     supports_streaming: bool = True,
     status_msg: Optional[Message] = None,
     return_message: bool = False,
+    delete_status_on_done: bool = True,
 ):
     """
     Unified high-performance media uploader.
     - Files <= 2 GB: Uploaded directly to the user's private chat via bot token.
     - Files > 2 GB (up to 4 GB): Uploaded to DUMP_CHANNEL_ID via Telegram Premium userbot,
       then copied to user chat or provided via direct download button.
+    - Files > effective max (e.g. > 4 GB): Automatically split into playable/chunked parts
+      and uploaded sequentially.
     """
     if not os.path.exists(file_path):
         logger.error(f"upload_media_result: file not found: {file_path}")
@@ -223,17 +229,94 @@ async def upload_media_result(
 
     out_size = os.path.getsize(file_path)
     is_premium_active = bool(user_client and getattr(user_client, "is_connected", False))
+    effective_max = get_effective_max_upload_size()
 
-    if out_size > get_effective_max_upload_size():
+    if out_size > effective_max:
         if status_msg:
             try:
                 await status_msg.edit_text(
-                    text=build_file_too_large_text(out_size, is_premium_active),
-                    reply_markup=get_back_to_video_keyboard(),
+                    f"✂️ **File exceeds {humanbytes(effective_max)} ({humanbytes(out_size)})!**\n\n"
+                    f"⏳ Splitting into parts for Telegram upload...",
                 )
             except Exception:
                 pass
-        return False
+
+        split_dir = os.path.join(
+            DOWNLOADS_DIR,
+            f"split_{chat_id}_{int(time.time())}",
+        )
+        try:
+            parts = await asyncio.to_thread(
+                split_large_file_for_upload,
+                file_path,
+                media_type,
+                effective_max,
+                split_dir,
+            )
+            if not parts:
+                if status_msg:
+                    try:
+                        await status_msg.edit_text(
+                            text=build_file_too_large_text(out_size, is_premium_active),
+                            reply_markup=get_back_to_video_keyboard(),
+                        )
+                    except Exception:
+                        pass
+                return False
+
+            total_parts = len(parts)
+            last_sent = None
+            task_id = f"{chat_id}_{status_msg.id}" if status_msg else None
+
+            for idx, (part_path, part_type, part_force_doc) in enumerate(parts, start=1):
+                if task_id and task_id in CANCELLED_TASKS:
+                    return False
+
+                part_name = os.path.basename(part_path)
+                part_size = os.path.getsize(part_path)
+                part_dur = int(get_media_duration(part_path) or 0) if part_type in ("audio", "video") and not part_force_doc else 0
+                part_w, part_h = (0, 0)
+                if part_type == "video" and not part_force_doc:
+                    part_w, part_h = get_video_dimensions(part_path)
+
+                part_caption = f"{caption}\n📦 **Part {idx}/{total_parts}** (`{humanbytes(part_size)}`)".strip()
+                part_progress = progress
+                if status_msg and task_id:
+                    part_uploader = get_uploader_client(part_size)
+                    part_progress = ProgressTracker(
+                        client=part_uploader,
+                        message=status_msg,
+                        task_id=task_id,
+                        action_name=f"📤 **Uploading Part {idx}/{total_parts}...**",
+                        interval=8.0,
+                        is_upload=True,
+                    )
+
+                res = await upload_media_result(
+                    client=client,
+                    chat_id=chat_id,
+                    file_path=part_path,
+                    file_name=part_name,
+                    media_type=part_type,
+                    caption=part_caption,
+                    thumb=thumb,
+                    duration=part_dur,
+                    width=part_w,
+                    height=part_h,
+                    progress=part_progress,
+                    force_document=part_force_doc,
+                    supports_streaming=(part_type == "video" and not part_force_doc),
+                    status_msg=status_msg,
+                    return_message=return_message,
+                    delete_status_on_done=(delete_status_on_done and idx == total_parts),
+                )
+                if not res:
+                    return False
+                last_sent = res
+
+            return last_sent if return_message else True
+        finally:
+            shutil.rmtree(split_dir, ignore_errors=True)
 
     # Normal upload (<= 2 GB): send directly to user via bot
     if out_size <= MAX_BOT_UPLOAD_SIZE:
@@ -271,7 +354,7 @@ async def upload_media_result(
                 force_document=True,
                 progress=progress,
             )
-        if status_msg:
+        if status_msg and delete_status_on_done:
             try:
                 await status_msg.delete()
             except Exception:
@@ -372,7 +455,7 @@ async def upload_media_result(
         except Exception as e:
             logger.warning(f"Could not delete temporary message from dump channel: {e}")
 
-        if status_msg:
+        if status_msg and delete_status_on_done:
             try:
                 await status_msg.delete()
             except Exception:
@@ -509,7 +592,10 @@ All menus operate directly inside a single message.
 
 
 async def get_fresh_media_message(client: Client, chat_id: int, message_id: int) -> Optional[Message]:
-    """Fetches fresh Message object with up-to-date file_reference from Telegram servers."""
+    """Fetches fresh Message object with up-to-date file_reference from Telegram servers (or local link store)."""
+    proxy = LOCAL_MEDIA_STORE.get((chat_id, message_id))
+    if proxy and os.path.exists(proxy.local_file_path):
+        return proxy
     try:
         msg = await client.get_messages(chat_id=chat_id, message_ids=message_id)
         return msg
@@ -566,8 +652,8 @@ def build_video_menu_text(message: Message) -> str:
         effective_max = get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
-                f"\n\n⚠️ **Warning:** This file is larger than **{humanbytes(effective_max)}**! "
-                f"Telegram can only re-upload files up to {humanbytes(effective_max)}."
+                f"\n\nℹ️ **Note:** This file is larger than **{humanbytes(effective_max)}**! "
+                f"It will be automatically split into parts when uploaded."
             )
 
         return (
@@ -601,8 +687,8 @@ def build_file_menu_text(message: Message) -> str:
         effective_max = get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
-                f"\n\n⚠️ **Warning:** This file is larger than **{humanbytes(effective_max)}**! "
-                f"Telegram can only re-upload files up to {humanbytes(effective_max)}."
+                f"\n\nℹ️ **Note:** This file is larger than **{humanbytes(effective_max)}**! "
+                f"It will be automatically split into parts when uploaded."
             )
 
         return (
@@ -1175,6 +1261,13 @@ async def callback_handler(client: Client, query: CallbackQuery):
     elif data == "close_menu":
         if user:
             discard_user_state(user.id)
+        media_msg_id = query.message.reply_to_message_id or (
+            query.message.reply_to_message.id if query.message.reply_to_message else None
+        )
+        if media_msg_id:
+            proxy = LOCAL_MEDIA_STORE.pop((query.message.chat.id, media_msg_id), None)
+            if proxy and getattr(proxy, "temp_dir", None):
+                shutil.rmtree(proxy.temp_dir, ignore_errors=True)
         try:
             # Delete both the bot's menu message and the user's original media message
             message_ids_to_delete = [query.message.id]
@@ -1838,10 +1931,14 @@ async def callback_handler(client: Client, query: CallbackQuery):
     elif data == "audio_menu_back":
         if user:
             discard_user_state(user.id)
+        media_msg_id = query.message.reply_to_message_id or (
+            query.message.reply_to_message.id if query.message.reply_to_message else None
+        )
+        is_local = bool(media_msg_id and (query.message.chat.id, media_msg_id) in LOCAL_MEDIA_STORE)
         # Restore main Audio Management Menu in the same message
         await query.message.edit_text(
             text=build_audio_menu_text(query.message),
-            reply_markup=get_audio_keyboard(),
+            reply_markup=get_audio_keyboard(is_local=is_local),
         )
         await query.answer()
         return
@@ -4006,9 +4103,13 @@ async def callback_handler(client: Client, query: CallbackQuery):
             state = USER_STATES.pop(user.id, None)
             if state and state.get("temp_dir"):
                 shutil.rmtree(state["temp_dir"], ignore_errors=True)
+        media_msg_id = query.message.reply_to_message_id or (
+            query.message.reply_to_message.id if query.message.reply_to_message else None
+        )
+        is_local = bool(media_msg_id and (query.message.chat.id, media_msg_id) in LOCAL_MEDIA_STORE)
         await query.message.edit_text(
             text=build_video_menu_text(query.message),
-            reply_markup=get_video_keyboard(),
+            reply_markup=get_video_keyboard(is_local=is_local),
         )
         await query.answer()
         return
@@ -4053,11 +4154,102 @@ async def callback_handler(client: Client, query: CallbackQuery):
         return
 
     elif data == "file_menu_back":
+        media_msg_id = query.message.reply_to_message_id or (
+            query.message.reply_to_message.id if query.message.reply_to_message else None
+        )
+        is_local = bool(media_msg_id and (query.message.chat.id, media_msg_id) in LOCAL_MEDIA_STORE)
         await query.message.edit_text(
             text=build_file_menu_text(query.message),
-            reply_markup=get_file_keyboard(),
+            reply_markup=get_file_keyboard(is_local=is_local),
         )
         await query.answer()
+        return
+
+    elif data == "local_upload":
+        media_msg_id = query.message.reply_to_message_id or (
+            query.message.reply_to_message.id if query.message.reply_to_message else None
+        )
+        chat_id = query.message.chat.id
+        proxy = LOCAL_MEDIA_STORE.get((chat_id, media_msg_id)) if media_msg_id else None
+        if not proxy or not os.path.exists(proxy.local_file_path):
+            await query.answer("❌ Downloaded file is no longer available on disk.", show_alert=True)
+            return
+
+        user_id = user.id if user else 0
+        task_id = f"{chat_id}_{query.message.id}"
+        CANCELLED_TASKS.discard(task_id)
+        USER_ACTIVE_TASKS.add(user_id)
+        register_user_task(task_id, "📤 **Uploading Media to Telegram...**", query.message)
+        await query.answer("Starting upload...")
+
+        try:
+            file_path = proxy.local_file_path
+            file_name = os.path.basename(file_path)
+            media_type = proxy.media_type
+            out_size = os.path.getsize(file_path)
+            settings = get_user_settings(user_id)
+            force_document = (
+                (media_type == "audio" and settings.get("upload_audio") == "file")
+                or (media_type == "video" and settings.get("upload_video") == "file")
+            )
+            duration = int(get_media_duration(file_path) or 0) if media_type in ("audio", "video") else 0
+            width, height = get_video_dimensions(file_path) if media_type == "video" else (0, 0)
+            custom_thumb = get_user_thumbnail(user_id)
+
+            uploader = get_uploader_client(out_size)
+            tracker_up = ProgressTracker(
+                client=uploader,
+                message=query.message,
+                task_id=task_id,
+                action_name="📤 **Uploading Media...**",
+                interval=8.0,
+                is_upload=True,
+            )
+
+            try:
+                await query.message.edit_text(
+                    f"📤 **Uploading {media_type.title()}...**\n\n• **File:** `{file_name}`\n• **Size:** `{humanbytes(out_size)}`",
+                    reply_markup=get_cancel_process_keyboard(task_id),
+                )
+            except Exception:
+                pass
+
+            ok = await upload_media_result(
+                client=client,
+                chat_id=chat_id,
+                file_path=file_path,
+                file_name=file_name,
+                media_type=media_type,
+                caption=f"`{file_name}`",
+                thumb=custom_thumb,
+                duration=duration,
+                width=width,
+                height=height,
+                progress=tracker_up,
+                force_document=force_document,
+                supports_streaming=(media_type == "video"),
+                status_msg=query.message,
+            )
+            if ok:
+                LOCAL_MEDIA_STORE.pop((chat_id, media_msg_id), None)
+                if getattr(proxy, "temp_dir", None):
+                    shutil.rmtree(proxy.temp_dir, ignore_errors=True)
+        except StopTransmission:
+            logger.info(f"Local upload {task_id} cancelled by user.")
+        except Exception as e:
+            logger.error(f"Error in local_upload: {e}", exc_info=True)
+            try:
+                await query.message.edit_text(
+                    f"❌ **Upload Error:** `{str(e)[:400]}`",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]]),
+                )
+            except Exception:
+                pass
+        finally:
+            USER_ACTIVE_TASKS.discard(user_id)
+            USER_TASK_INFO.pop(user_id, None)
+            ACTIVE_PROGRESS.pop(task_id, None)
+            CANCELLED_TASKS.discard(task_id)
         return
 
     await query.answer()
@@ -4105,6 +4297,7 @@ async def handle_link_download(client: Client, message: Message, url: str):
     )
 
     close_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]])
+    keep_temp_dir = False
 
     try:
         downloaded_path, err_msg = await download_from_link(
@@ -4124,90 +4317,31 @@ async def handle_link_download(client: Client, message: Message, url: str):
             )
             return
 
-        out_size = os.path.getsize(downloaded_path)
-        is_premium_active = bool(user_client and getattr(user_client, "is_connected", False))
-        if out_size > get_effective_max_upload_size():
-            await status_msg.edit_text(
-                text=build_file_too_large_text(out_size, is_premium_active),
-                reply_markup=close_kb,
-            )
-            return
-
         media_type = classify_downloaded_file(downloaded_path)
-        file_name = os.path.basename(downloaded_path)
-        settings = get_user_settings(user_id)
-        force_document = (
-            (media_type == "audio" and settings.get("upload_audio") == "file")
-            or (media_type == "video" and settings.get("upload_video") == "file")
-        )
-
-        duration = int(get_media_duration(downloaded_path) or 0) if media_type in ("audio", "video") else 0
-        width, height = (0, 0)
-        if media_type == "video":
-            width, height = get_video_dimensions(downloaded_path)
-
-        custom_thumb = get_user_thumbnail(user_id)
-        uploader = get_uploader_client(out_size)
-        tracker_up = ProgressTracker(
-            client=uploader,
-            message=status_msg,
-            task_id=task_id,
-            action_name="📤 **Uploading Downloaded Media...**",
-            interval=8.0,
-            is_upload=True,
-        )
-
-        try:
-            await status_msg.edit_text(
-                f"📤 **Uploading {media_type.title()}...**\n\n• **File:** `{file_name}`\n• **Size:** `{humanbytes(out_size)}`",
-                reply_markup=get_cancel_process_keyboard(task_id),
-            )
-        except Exception:
-            pass
-
-        sent_msg = await upload_media_result(
-            client=client,
+        create_local_media_proxy(
             chat_id=chat_id,
+            msg_id=message.id,
             file_path=downloaded_path,
-            file_name=file_name,
+            temp_dir=temp_dir,
             media_type=media_type,
-            caption=f"`{file_name}`",
-            thumb=custom_thumb,
-            duration=duration,
-            width=width,
-            height=height,
-            progress=tracker_up,
-            force_document=force_document,
-            supports_streaming=(media_type == "video"),
-            status_msg=status_msg,
-            return_message=True,
         )
+        keep_temp_dir = True
 
-        if task_id in CANCELLED_TASKS:
-            return
-
-        if sent_msg and isinstance(sent_msg, Message):
-            detected_type, _ = detect_media(sent_msg)
-            menu_type = detected_type if detected_type in ("audio", "video", "file") else media_type
-
-            if menu_type == "audio":
-                await sent_msg.reply_text(
-                    text=build_audio_menu_text(sent_msg),
-                    reply_markup=get_audio_keyboard(),
-                    quote=True,
-                )
-            elif menu_type == "video":
-                await sent_msg.reply_text(
-                    text=build_video_menu_text(sent_msg),
-                    reply_markup=get_video_keyboard(),
-                    quote=True,
-                )
-            else:
-                await sent_msg.reply_text(
-                    text=build_file_menu_text(sent_msg),
-                    reply_markup=get_file_keyboard(),
-                    quote=True,
-                )
+        if media_type == "audio":
+            await status_msg.edit_text(
+                text=build_audio_menu_text(status_msg),
+                reply_markup=get_audio_keyboard(is_local=True),
+            )
+        elif media_type == "video":
+            await status_msg.edit_text(
+                text=build_video_menu_text(status_msg),
+                reply_markup=get_video_keyboard(is_local=True),
+            )
+        else:
+            await status_msg.edit_text(
+                text=build_file_menu_text(status_msg),
+                reply_markup=get_file_keyboard(is_local=True),
+            )
 
     except StopTransmission:
         logger.info(f"Link task {task_id} stopped by user.")
@@ -4225,7 +4359,8 @@ async def handle_link_download(client: Client, message: Message, url: str):
         USER_TASK_INFO.pop(user_id, None)
         ACTIVE_PROGRESS.pop(task_id, None)
         CANCELLED_TASKS.discard(task_id)
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        if not keep_temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.on_message(filters.text & filters.private & ~filters.command(["start", "help", "about", "showthumb", "delthumb", "settings", "active_task", "cancel_task"]))
