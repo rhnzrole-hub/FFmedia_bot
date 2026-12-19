@@ -6,6 +6,7 @@ import shlex
 import shutil
 import signal
 import sys
+import tempfile
 import time
 from typing import Optional, Callable
 
@@ -232,19 +233,21 @@ async def upload_media_result(
     effective_max = get_effective_max_upload_size()
 
     if out_size > effective_max:
+        task_id = f"{chat_id}_{status_msg.id}" if status_msg else None
         if status_msg:
             try:
                 await status_msg.edit_text(
                     f"✂️ **File exceeds {humanbytes(effective_max)} ({humanbytes(out_size)})!**\n\n"
                     f"⏳ Splitting into parts for Telegram upload...",
+                    reply_markup=get_cancel_process_keyboard(task_id),
                 )
             except Exception:
                 pass
 
-        split_dir = os.path.join(
-            DOWNLOADS_DIR,
-            f"split_{chat_id}_{int(time.time())}",
-        )
+        if task_id in CANCELLED_TASKS:
+            return False
+        os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+        split_dir = tempfile.mkdtemp(prefix=f"split_{chat_id}_", dir=DOWNLOADS_DIR)
         try:
             parts = await asyncio.to_thread(
                 split_large_file_for_upload,
@@ -266,12 +269,12 @@ async def upload_media_result(
 
             total_parts = len(parts)
             last_sent = None
-            task_id = f"{chat_id}_{status_msg.id}" if status_msg else None
 
             for idx, (part_path, part_type, part_force_doc) in enumerate(parts, start=1):
                 if task_id and task_id in CANCELLED_TASKS:
                     return False
 
+                part_force_doc = force_document or part_force_doc
                 part_name = os.path.basename(part_path)
                 part_size = os.path.getsize(part_path)
                 part_dur = int(get_media_duration(part_path) or 0) if part_type in ("audio", "video") and not part_force_doc else 0
@@ -282,7 +285,7 @@ async def upload_media_result(
                 part_caption = f"{caption}\n📦 **Part {idx}/{total_parts}** (`{humanbytes(part_size)}`)".strip()
                 part_progress = progress
                 if status_msg and task_id:
-                    part_uploader = get_uploader_client(part_size)
+                    part_uploader = get_upload_client(part_size, client)
                     part_progress = ProgressTracker(
                         client=part_uploader,
                         message=status_msg,
@@ -354,6 +357,8 @@ async def upload_media_result(
                 force_document=True,
                 progress=progress,
             )
+        if not sent_msg:
+            return False
         if status_msg and delete_status_on_done:
             try:
                 await status_msg.delete()
@@ -504,7 +509,7 @@ async def upload_media_result(
         f"Click the button below to view or download your file:"
     )
 
-    if status_msg:
+    if status_msg and delete_status_on_done:
         try:
             await status_msg.edit_text(
                 text=success_text,
@@ -532,6 +537,46 @@ USER_STATES = {}
 # Absolute base directory so downloads/thumbnails do not depend on the working directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
+LINK_DOWNLOAD_RETENTION = 24 * 60 * 60
+LINK_DOWNLOAD_CLEANUP_INTERVAL = 5 * 60
+LINK_DOWNLOAD_DIR_PATTERN = re.compile(r"(\d+)_link_\d+(?:_[a-z0-9_]+)?")
+LINK_MEDIA_TASKS: dict[int, str] = {}
+
+
+def remove_local_media(chat_id: int, message_id: int):
+    proxy = LOCAL_MEDIA_STORE.pop((chat_id, message_id), None)
+    if proxy:
+        shutil.rmtree(proxy.temp_dir, ignore_errors=True)
+
+
+def prune_link_downloads():
+    """Remove expired link downloads, including directories left by previous runs."""
+    cutoff = time.time() - LINK_DOWNLOAD_RETENTION
+    proxy_keys_by_dir = {proxy.temp_dir: key for key, proxy in LOCAL_MEDIA_STORE.items()}
+    try:
+        with os.scandir(DOWNLOADS_DIR) as entries:
+            for entry in entries:
+                match = LINK_DOWNLOAD_DIR_PATTERN.fullmatch(entry.name)
+                if not match or int(match.group(1)) in USER_ACTIVE_TASKS:
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.stat(follow_symlinks=False).st_mtime > cutoff:
+                        continue
+                    shutil.rmtree(entry.path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    logger.warning("Failed to clean up link download %s: %s", entry.name, e)
+                    continue
+                key = proxy_keys_by_dir.get(entry.path)
+                if key is not None:
+                    LOCAL_MEDIA_STORE.pop(key, None)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Failed to scan link downloads: %s", e)
 
 
 def discard_user_state(user_id: int):
@@ -869,11 +914,15 @@ async def cancel_task_command_handler(client: Client, message: Message):
     if task_id:
         CANCELLED_TASKS.add(task_id)
         ACTIVE_PROGRESS.pop(task_id, None)
-    USER_ACTIVE_TASKS.discard(user_id)
-    task_info = USER_TASK_INFO.pop(user_id, None)
+    link_task = user_id in LINK_MEDIA_TASKS
+    task_info = USER_TASK_INFO.get(user_id) if link_task else USER_TASK_INFO.pop(user_id, None)
+    if not link_task:
+        USER_ACTIVE_TASKS.discard(user_id)
 
     back_kb = get_back_to_audio_keyboard()
-    if user_id in USER_STATES:
+    if link_task:
+        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]])
+    elif user_id in USER_STATES:
         popped_state = USER_STATES.pop(user_id, None)
         if popped_state:
             popped_action = popped_state.get("action", "")
@@ -1151,14 +1200,20 @@ async def callback_handler(client: Client, query: CallbackQuery):
     # --- CANCEL CURRENT TRANSMISSION ---
     elif data.startswith("cancel_"):
         task_id = data.split("cancel_", 1)[1]
+        user_id = user.id if user else 0
+        link_task_id = LINK_MEDIA_TASKS.get(user_id)
+        if (link_task_id or task_id.startswith(f"{user_id}_url_")) and task_id != link_task_id:
+            await query.answer("This task is no longer active.", show_alert=True)
+            return
         CANCELLED_TASKS.add(task_id)
         ACTIVE_PROGRESS.pop(task_id, None)
-        USER_ACTIVE_TASKS.discard(user.id if user else 0)
-        USER_TASK_INFO.pop(user.id if user else 0, None)
         back_kb = get_back_to_audio_keyboard()
-        if user and task_id.startswith(f"{user.id}_url_"):
+        if link_task_id:
             back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]])
-        if user and user.id in USER_STATES:
+        else:
+            USER_ACTIVE_TASKS.discard(user_id)
+            USER_TASK_INFO.pop(user_id, None)
+        if not link_task_id and user_id in USER_STATES:
             popped_state = USER_STATES.pop(user.id, None)
             if popped_state:
                 popped_action = popped_state.get("action", "")
@@ -1259,15 +1314,20 @@ async def callback_handler(client: Client, query: CallbackQuery):
         return
 
     elif data == "close_menu":
-        if user:
-            discard_user_state(user.id)
         media_msg_id = query.message.reply_to_message_id or (
             query.message.reply_to_message.id if query.message.reply_to_message else None
         )
+        chat_id = query.message.chat.id
+        if user and (
+            user.id in LINK_MEDIA_TASKS
+            or (user.id in USER_ACTIVE_TASKS and (chat_id, media_msg_id) in LOCAL_MEDIA_STORE)
+        ):
+            await query.answer("Please wait for the active task to finish.", show_alert=True)
+            return
+        if user:
+            discard_user_state(user.id)
         if media_msg_id:
-            proxy = LOCAL_MEDIA_STORE.pop((query.message.chat.id, media_msg_id), None)
-            if proxy and getattr(proxy, "temp_dir", None):
-                shutil.rmtree(proxy.temp_dir, ignore_errors=True)
+            remove_local_media(chat_id, media_msg_id)
         try:
             # Delete both the bot's menu message and the user's original media message
             message_ids_to_delete = [query.message.id]
@@ -4172,17 +4232,18 @@ async def callback_handler(client: Client, query: CallbackQuery):
         chat_id = query.message.chat.id
         proxy = LOCAL_MEDIA_STORE.get((chat_id, media_msg_id)) if media_msg_id else None
         if not proxy or not os.path.exists(proxy.local_file_path):
-            await query.answer("❌ Downloaded file is no longer available on disk.", show_alert=True)
+            await query.answer("❌ Downloaded file has expired or been removed. Send the link again.", show_alert=True)
             return
 
         user_id = user.id if user else 0
         task_id = f"{chat_id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
         USER_ACTIVE_TASKS.add(user_id)
+        LINK_MEDIA_TASKS[user_id] = task_id
         register_user_task(task_id, "📤 **Uploading Media to Telegram...**", query.message)
-        await query.answer("Starting upload...")
 
         try:
+            await query.answer("Starting upload...")
             file_path = proxy.local_file_path
             file_name = os.path.basename(file_path)
             media_type = proxy.media_type
@@ -4196,7 +4257,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             width, height = get_video_dimensions(file_path) if media_type == "video" else (0, 0)
             custom_thumb = get_user_thumbnail(user_id)
 
-            uploader = get_uploader_client(out_size)
+            uploader = get_upload_client(out_size, client)
             tracker_up = ProgressTracker(
                 client=uploader,
                 message=query.message,
@@ -4214,6 +4275,8 @@ async def callback_handler(client: Client, query: CallbackQuery):
             except Exception:
                 pass
 
+            if task_id in CANCELLED_TASKS:
+                return
             ok = await upload_media_result(
                 client=client,
                 chat_id=chat_id,
@@ -4231,9 +4294,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 status_msg=query.message,
             )
             if ok:
-                LOCAL_MEDIA_STORE.pop((chat_id, media_msg_id), None)
-                if getattr(proxy, "temp_dir", None):
-                    shutil.rmtree(proxy.temp_dir, ignore_errors=True)
+                remove_local_media(chat_id, media_msg_id)
         except StopTransmission:
             logger.info(f"Local upload {task_id} cancelled by user.")
         except Exception as e:
@@ -4246,6 +4307,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             except Exception:
                 pass
         finally:
+            LINK_MEDIA_TASKS.pop(user_id, None)
             USER_ACTIVE_TASKS.discard(user_id)
             USER_TASK_INFO.pop(user_id, None)
             ACTIVE_PROGRESS.pop(task_id, None)
@@ -4256,10 +4318,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
 
 
 async def handle_link_download(client: Client, message: Message, url: str):
-    """
-    Downloads media from a magnet/torrent or HTTP/HTTPS link, uploads it to Telegram,
-    and opens the Audio or Video management menu based on the detected media type.
-    """
+    """Download link media locally and open its management menu."""
     user = message.from_user
     user_id = user.id if user else 0
     chat_id = message.chat.id
@@ -4274,32 +4333,34 @@ async def handle_link_download(client: Client, message: Message, url: str):
 
     task_id = f"{user_id}_url_{message.id}"
     CANCELLED_TASKS.discard(task_id)
+    USER_ACTIVE_TASKS.add(user_id)
+    LINK_MEDIA_TASKS[user_id] = task_id
 
     is_magnet = url.lower().startswith("magnet:") or url.lower().endswith(".torrent")
+    action_name = "🧲 **Downloading Torrent / Magnet...**" if is_magnet else "📥 **Downloading Media from Link...**"
     init_text = (
         "🧲 **Magnet / Torrent Link Detected!**\n\n⏳ Connecting to peers and fetching metadata..."
         if is_magnet
         else "🔗 **Link Detected!**\n\n⏳ Preparing download..."
     )
-    status_msg = await message.reply_text(
-        init_text,
-        reply_markup=get_cancel_process_keyboard(task_id),
-        quote=True,
-    )
-
-    temp_dir = os.path.join(DOWNLOADS_DIR, f"{user_id}_link_{int(time.time())}")
-    os.makedirs(temp_dir, exist_ok=True)
-    USER_ACTIVE_TASKS.add(user_id)
-    register_user_task(
-        task_id,
-        "🧲 **Downloading Torrent / Magnet...**" if is_magnet else "📥 **Downloading Media from Link...**",
-        status_msg,
-    )
-
     close_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]])
+    status_msg = None
+    temp_dir = None
     keep_temp_dir = False
 
     try:
+        register_user_task(task_id, action_name)
+        status_msg = await message.reply_text(
+            init_text,
+            reply_markup=get_cancel_process_keyboard(task_id),
+            quote=True,
+        )
+        register_user_task(task_id, action_name, status_msg)
+        if task_id in CANCELLED_TASKS:
+            raise StopTransmission
+
+        os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+        temp_dir = tempfile.mkdtemp(prefix=f"{user_id}_link_{message.id}_", dir=DOWNLOADS_DIR)
         downloaded_path, err_msg = await download_from_link(
             url=url,
             output_dir=temp_dir,
@@ -4308,7 +4369,7 @@ async def handle_link_download(client: Client, message: Message, url: str):
         )
 
         if task_id in CANCELLED_TASKS or err_msg == "CANCELLED":
-            return
+            raise StopTransmission
 
         if err_msg or not downloaded_path or not os.path.exists(downloaded_path):
             await status_msg.edit_text(
@@ -4325,8 +4386,7 @@ async def handle_link_download(client: Client, message: Message, url: str):
             temp_dir=temp_dir,
             media_type=media_type,
         )
-        keep_temp_dir = True
-
+        os.utime(temp_dir, None)
         if media_type == "audio":
             await status_msg.edit_text(
                 text=build_audio_menu_text(status_msg),
@@ -4342,25 +4402,39 @@ async def handle_link_download(client: Client, message: Message, url: str):
                 text=build_file_menu_text(status_msg),
                 reply_markup=get_file_keyboard(is_local=True),
             )
+        if task_id in CANCELLED_TASKS:
+            raise StopTransmission
+        keep_temp_dir = True
 
     except StopTransmission:
         logger.info(f"Link task {task_id} stopped by user.")
+        if status_msg:
+            try:
+                await status_msg.edit_text(
+                    "🚫 **Process Cancelled!**\n\nThe operation was aborted by user.",
+                    reply_markup=close_kb,
+                )
+            except Exception:
+                pass
     except Exception as e:
         logger.error(f"Error in handle_link_download: {e}", exc_info=True)
-        try:
-            await status_msg.edit_text(
-                f"❌ **Link Processing Error:** `{str(e)[:400]}`",
-                reply_markup=close_kb,
-            )
-        except Exception:
-            pass
+        if status_msg:
+            try:
+                await status_msg.edit_text(
+                    f"❌ **Link Processing Error:** `{str(e)[:400]}`",
+                    reply_markup=close_kb,
+                )
+            except Exception:
+                pass
     finally:
+        if temp_dir and not keep_temp_dir:
+            LOCAL_MEDIA_STORE.pop((chat_id, message.id), None)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        LINK_MEDIA_TASKS.pop(user_id, None)
         USER_ACTIVE_TASKS.discard(user_id)
         USER_TASK_INFO.pop(user_id, None)
         ACTIVE_PROGRESS.pop(task_id, None)
         CANCELLED_TASKS.discard(task_id)
-        if not keep_temp_dir:
-            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.on_message(filters.text & filters.private & ~filters.command(["start", "help", "about", "showthumb", "delthumb", "settings", "active_task", "cancel_task"]))
@@ -5467,6 +5541,7 @@ async def text_input_handler(client: Client, message: Message):
 
 
 async def run_bot():
+    prune_link_downloads()
     await app.start()
     logger.info("✅ FF Media Bot is active and listening for messages! (Press Ctrl+C to stop)")
     if user_client:
@@ -5487,9 +5562,13 @@ async def run_bot():
     else:
         logger.info("ℹ️ DUMP_CHANNEL_ID not set in .env. Run 'py create_dump_channel.py' to enable 4 GB uploads.")
     try:
+        next_link_cleanup = time.monotonic() + LINK_DOWNLOAD_CLEANUP_INTERVAL
         # Sleep in 1-second chunks so Windows console can trigger Ctrl+C immediately
         while True:
             await asyncio.sleep(1)
+            if time.monotonic() >= next_link_cleanup:
+                prune_link_downloads()
+                next_link_cleanup = time.monotonic() + LINK_DOWNLOAD_CLEANUP_INTERVAL
     except (asyncio.CancelledError, KeyboardInterrupt):
         pass
     finally:
