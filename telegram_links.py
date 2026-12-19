@@ -1,19 +1,22 @@
 """Resolve Telegram post links and open explicitly provisioned account sessions."""
 
+import asyncio
+import logging
 import os
 import re
 import tempfile
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, urlsplit
 
-from hydrogram import Client, enums, raw, utils
+from hydrogram import Client, StopTransmission, raw, utils
 from hydrogram.errors import (
     BotMethodInvalid,
     ChannelInvalid,
     ChannelPrivate,
     ChatAdminRequired,
+    FloodWait,
     MessageIdInvalid,
     PeerIdInvalid,
     Unauthorized,
@@ -24,6 +27,7 @@ from hydrogram.errors import (
 
 import config
 
+logger = logging.getLogger("FFMediaBot.TelegramLinks")
 SESSION_DIR = Path(__file__).resolve().parent / "telegram_sessions"
 TELEGRAM_URL = re.compile(
     r"(?<![\w./@-])(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"']*",
@@ -126,7 +130,7 @@ async def revoke_account(user_id: int):
 
 
 async def get_telegram_post(reader: Client, post: TelegramPost):
-    """Return a visible, unprotected post and skip private peers on shared readers."""
+    """Return a post that the reader can access."""
     try:
         if isinstance(post.peer, str):
             resolved = await reader.invoke(raw.functions.contacts.ResolveUsername(username=post.peer))
@@ -139,23 +143,12 @@ async def get_telegram_post(reader: Client, post: TelegramPost):
                 async for dialog in dialogs:
                     if dialog.chat.id == post.peer:
                         break
-                else:
-                    return None
             chat = await reader.get_chat(post.peer)
-            member = await reader.get_chat_member(chat.id, "me")
-            if member.status in {enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED} or (
-                member.status == enums.ChatMemberStatus.RESTRICTED and not member.is_member
-            ):
-                return None
-        if chat.has_protected_content:
-            raise TelegramLinkError("This chat has content protection enabled.")
         source = await reader.get_messages(chat.id, post.message_id, replies=0)
     except ACCESS_ERRORS:
         return None
     if source is None or source.empty:
         return None
-    if source.has_protected_content:
-        raise TelegramLinkError("This post has content protection enabled.")
     return source
 
 
@@ -163,6 +156,74 @@ def safe_download_name(name: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f`]', "_", name).strip(" .")
     stem, extension = os.path.splitext(name)
     name = stem[:150] + extension[:25]
-    if os.path.isreserved(name):
+    if PureWindowsPath(name).is_reserved():
         name = "_" + name
     return name or "media"
+
+
+async def download_complete_media(
+    reader: Client,
+    source,
+    file_path: str,
+    expected_size: int,
+    progress,
+    is_cancelled,
+    max_attempts: int = 5,
+) -> str:
+    """Resume Telegram media at 1 MiB boundaries and accept only the full file."""
+    if expected_size <= 0:
+        raise TelegramLinkError("Telegram did not provide this file's size; download cannot be verified.")
+
+    partial_path = file_path + ".partial"
+    chunk_size = 1024 * 1024  # Hydrogram stream_media offsets are measured in 1 MiB chunks.
+
+    for attempt in range(1, max_attempts + 1):
+        if is_cancelled():
+            raise StopTransmission
+
+        current = os.path.getsize(partial_path) if os.path.exists(partial_path) else 0
+        if current > expected_size:
+            raise TelegramLinkError("Downloaded file exceeded the size reported by Telegram.")
+        if current == expected_size:
+            os.replace(partial_path, file_path)
+            return file_path
+
+        aligned = current - current % chunk_size
+        with open(partial_path, "ab") as output:
+            if aligned != current:
+                output.truncate(aligned)
+                current = aligned
+            try:
+                async for chunk in reader.stream_media(source, offset=aligned // chunk_size):
+                    if is_cancelled():
+                        raise StopTransmission
+                    if not chunk:
+                        break
+                    if current + len(chunk) > expected_size:
+                        raise TelegramLinkError("Downloaded file exceeded the size reported by Telegram.")
+                    output.write(chunk)
+                    current += len(chunk)
+                    await progress(current, expected_size)
+                    if current == expected_size:
+                        break
+            except (StopTransmission, FloodWait, TelegramLinkError):
+                raise
+            except Exception as error:
+                logger.warning("Telegram download attempt %s/%s failed: %s", attempt, max_attempts, error)
+
+        if current == expected_size:
+            os.replace(partial_path, file_path)
+            return file_path
+
+        logger.warning(
+            "Telegram download ended early on attempt %s/%s: %s/%s bytes",
+            attempt, max_attempts, current, expected_size,
+        )
+        if attempt < max_attempts:
+            delay = min(10 * 2 ** (attempt - 1), 60)
+            for _ in range(delay):
+                if is_cancelled():
+                    raise StopTransmission
+                await asyncio.sleep(1)
+
+    raise TelegramLinkError("Telegram stopped sending this file before completion. Please try the link again later.")

@@ -48,6 +48,7 @@ from telegram_links import (
     TELEGRAM_URL,
     TelegramLinkError,
     TelegramPost,
+    download_complete_media,
     get_telegram_post,
     linked_account,
     parse_telegram_post,
@@ -254,7 +255,7 @@ async def upload_media_result(
 
     out_size = os.path.getsize(file_path)
     is_premium_active = bool(user_client and getattr(user_client, "is_connected", False))
-    effective_max = MAX_BOT_UPLOAD_SIZE if has_private_link_media(chat_id) else get_effective_max_upload_size()
+    effective_max = get_effective_max_upload_size()
 
     if out_size > effective_max:
         task_id = f"{chat_id}_{status_msg.id}" if status_msg else None
@@ -571,12 +572,6 @@ TELEGRAM_LOGIN_LOCKS: dict[int, asyncio.Lock] = {}
 LOGIN_TIMEOUT = 5 * 60
 
 
-def has_private_link_media(chat_id: int) -> bool:
-    # A tool can combine multiple inputs, so keep all outputs in the user's chat
-    # while any private download is available to that user.
-    return any(owner == chat_id and proxy.private_source for (owner, _), proxy in LOCAL_MEDIA_STORE.items())
-
-
 def remove_local_media(chat_id: int, message_id: int):
     proxy = LOCAL_MEDIA_STORE.pop((chat_id, message_id), None)
     if proxy:
@@ -738,7 +733,7 @@ def build_video_menu_text(message: Message) -> str:
         mime_type = info.get("mime_type", "video/mp4")
 
         limit_warn = ""
-        effective_max = MAX_BOT_UPLOAD_SIZE if has_private_link_media(message.chat.id) else get_effective_max_upload_size()
+        effective_max = get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
                 f"\n\nℹ️ **Note:** This file is larger than **{humanbytes(effective_max)}**! "
@@ -773,7 +768,7 @@ def build_file_menu_text(message: Message) -> str:
         mime_type = info.get("mime_type", "Unknown")
 
         limit_warn = ""
-        effective_max = MAX_BOT_UPLOAD_SIZE if has_private_link_media(message.chat.id) else get_effective_max_upload_size()
+        effective_max = get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
                 f"\n\nℹ️ **Note:** This file is larger than **{humanbytes(effective_max)}**! "
@@ -2236,18 +2231,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
         media_msg_id = query.message.reply_to_message_id or (
             query.message.reply_to_message.id if query.message.reply_to_message else None
         )
-        if media_msg_id:
-            target_msg = await get_fresh_media_message(client, query.message.chat.id, media_msg_id)
-            if target_msg:
-                _, t_info = detect_media(target_msg)
-                effective_max = get_effective_max_upload_size()
-                if t_info.get("file_size", 0) > effective_max:
-                    await query.answer(
-                        f"⚠️ This file is larger than {humanbytes(effective_max)}! Telegram cannot re-upload files larger than {humanbytes(effective_max)}.",
-                        show_alert=True,
-                    )
-                    return
-
         if user:
             USER_STATES[user.id] = {
                 "action": "video_rename",
@@ -2562,14 +2545,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 caption = caption[:990] + "..."
 
             out_size = os.path.getsize(output_path)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await query.message.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
-
             user_thumb = get_user_thumbnail(user.id)
             out_duration = get_media_duration(output_path)
             vid_w, vid_h = get_video_dimensions(output_path)
@@ -2936,13 +2911,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
             )
 
             out_size = os.path.getsize(output_path)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await query.message.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
 
             user_thumb = get_user_thumbnail(user.id)
             out_duration = get_media_duration(output_path)
@@ -3251,13 +3219,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
                     continue
 
                 out_size = os.path.getsize(out_path)
-                if out_size > get_effective_max_upload_size():
-                    ACTIVE_PROGRESS.pop(task_id, None)
-                    await query.message.edit_text(
-                        text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                        reply_markup=get_back_to_video_keyboard(),
-                    )
-                    return
 
                 tracker_up = ProgressTracker(
                     client=client,
@@ -3546,13 +3507,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 return
 
             out_size = os.path.getsize(output_file)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await query.message.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
 
             out_duration = get_media_duration(output_file) or get_media_duration(downloaded_video)
             vid_w, vid_h = get_video_dimensions(output_file)
@@ -3864,13 +3818,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 out_duration = int(total_expected_duration)
 
             out_size = os.path.getsize(output_file)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await query.message.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
 
             user_thumb = get_user_thumbnail(user.id)
             vid_w, vid_h = get_video_dimensions(output_file)
@@ -4160,13 +4107,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
                 return
 
             out_size = os.path.getsize(final_output_file)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await query.message.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
 
             final_ext = os.path.splitext(final_output_file)[1] or orig_ext
             out_filename = f"{base_name}{final_ext}"
@@ -4465,17 +4405,6 @@ async def callback_handler(client: Client, query: CallbackQuery):
             await query.answer("❌ Downloaded file has expired or been removed. Send the link again.", show_alert=True)
             return
 
-        if proxy.telegram_source:
-            limit = MAX_BOT_UPLOAD_SIZE
-            if config.DUMP_CHANNEL_ID and not has_private_link_media(chat_id):
-                limit = get_effective_max_upload_size()
-            if os.path.getsize(proxy.local_file_path) > limit:
-                await query.answer(
-                    f"The original file exceeds the {humanbytes(limit)} limit for Upload Now.",
-                    show_alert=True,
-                )
-                return
-
         user_id = user.id if user else 0
         task_id = f"{chat_id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
@@ -4566,13 +4495,16 @@ async def download_telegram_media(reader: Client, source: Message, temp_dir: str
         raise TelegramLinkError("This post has no supported video, audio, photo or file.")
     if task_id in CANCELLED_TASKS:
         raise StopTransmission
-    downloaded = await reader.download_media(
+    downloaded = await download_complete_media(
+        reader,
         source,
-        file_name=os.path.join(temp_dir, safe_download_name(info["file_name"])),
-        progress=ProgressTracker(
+        os.path.join(temp_dir, safe_download_name(info["file_name"])),
+        info.get("file_size") or (source.photo.file_size if source.photo else 0),
+        ProgressTracker(
             reader, status_msg, task_id, action_name="📥 **Downloading Telegram Media...**",
             interval=8.0, is_upload=False,
         ),
+        lambda: task_id in CANCELLED_TASKS,
     )
     return downloaded, media_type
 
@@ -5388,13 +5320,6 @@ async def text_input_handler(client: Client, message: Message):
             os.rename(downloaded, renamed_path)
 
             out_size = os.path.getsize(renamed_path)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await menu_msg.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
 
             tracker_up = ProgressTracker(
                 client=client,
@@ -5637,13 +5562,6 @@ async def text_input_handler(client: Client, message: Message):
                 return
 
             out_size = os.path.getsize(trimmed_path)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await menu_msg.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
 
             out_duration = get_media_duration(trimmed_path)
             vid_w, vid_h = get_video_dimensions(trimmed_path)
@@ -5783,13 +5701,6 @@ async def text_input_handler(client: Client, message: Message):
                 return
 
             out_size = os.path.getsize(output_path)
-            if out_size > get_effective_max_upload_size():
-                ACTIVE_PROGRESS.pop(task_id, None)
-                await menu_msg.edit_text(
-                    text=build_file_too_large_text(out_size, bool(user_client and getattr(user_client, "is_connected", False))),
-                    reply_markup=get_back_to_video_keyboard(),
-                )
-                return
 
             out_duration = get_media_duration(output_path) or int(target_duration)
             vid_w, vid_h = get_video_dimensions(output_path)
