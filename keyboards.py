@@ -52,7 +52,7 @@ def get_audio_keyboard(is_local: bool = False) -> InlineKeyboardMarkup:
         ],
     ]
     if is_local:
-        rows.append([InlineKeyboardButton("📤 Upload to Telegram", callback_data="local_upload")])
+        rows.append([InlineKeyboardButton("📤 Upload Now", callback_data="local_upload")])
     rows.append([InlineKeyboardButton("❌ Close Menu", callback_data="close_menu")])
     return InlineKeyboardMarkup(rows)
 
@@ -200,7 +200,7 @@ def get_video_keyboard(is_local: bool = False) -> InlineKeyboardMarkup:
         ],
     ]
     if is_local:
-        rows.append([InlineKeyboardButton("📤 Upload to Telegram", callback_data="local_upload")])
+        rows.append([InlineKeyboardButton("📤 Upload Now", callback_data="local_upload")])
     rows.append([InlineKeyboardButton("❌ Close Menu", callback_data="close_menu")])
     return InlineKeyboardMarkup(rows)
 
@@ -478,7 +478,7 @@ def get_file_keyboard(is_local: bool = False) -> InlineKeyboardMarkup:
         ],
     ]
     if is_local:
-        rows.append([InlineKeyboardButton("📤 Upload to Telegram", callback_data="local_upload")])
+        rows.append([InlineKeyboardButton("📤 Upload Now", callback_data="local_upload")])
     rows.append([InlineKeyboardButton("❌ Close Menu", callback_data="close_menu")])
     return InlineKeyboardMarkup(rows)
 

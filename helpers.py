@@ -58,12 +58,16 @@ class LocalMediaProxy:
         width: int = 0,
         height: int = 0,
         mime_type: str = "application/octet-stream",
+        telegram_source: bool = False,
+        private_source: bool = False,
     ):
         self.id = msg_id
         self.chat = SimpleNamespace(id=chat_id)
         self.local_file_path = file_path
         self.temp_dir = temp_dir
         self.media_type = media_type
+        self.telegram_source = telegram_source
+        self.private_source = private_source
         self.audio = None
         self.voice = None
         self.video = None
@@ -3057,6 +3061,9 @@ def create_local_media_proxy(
     file_path: str,
     temp_dir: str,
     media_type: str,
+    *,
+    telegram_source: bool = False,
+    private_source: bool = False,
 ) -> LocalMediaProxy:
     """Registers a locally downloaded file in LOCAL_MEDIA_STORE and returns its proxy."""
     file_name = os.path.basename(file_path)
@@ -3079,6 +3086,8 @@ def create_local_media_proxy(
         width=width,
         height=height,
         mime_type=mime_type or ("video/mp4" if media_type == "video" else "audio/mpeg" if media_type == "audio" else "application/octet-stream"),
+        telegram_source=telegram_source,
+        private_source=private_source,
     )
     LOCAL_MEDIA_STORE[(chat_id, msg_id)] = proxy
     return proxy

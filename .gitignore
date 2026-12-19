@@ -1,5 +1,6 @@
 .env
 *.session*
+telegram_sessions/
 __pycache__/
 *.pyc
 downloads/

@@ -34,7 +34,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("FFMediaBot")
 
-from hydrogram import Client, filters, StopTransmission
+from hydrogram import Client, filters, StopTransmission, raw
+from hydrogram.errors import FloodWait, RPCError, SessionPasswordNeeded
 from hydrogram.types import (
     Message,
     CallbackQuery,
@@ -43,6 +44,18 @@ from hydrogram.types import (
 )
 
 import config
+from telegram_links import (
+    TELEGRAM_URL,
+    TelegramLinkError,
+    TelegramPost,
+    get_telegram_post,
+    linked_account,
+    parse_telegram_post,
+    revoke_account,
+    save_account_session,
+    safe_download_name,
+    session_path,
+)
 
 # Apply high-speed cryptography (TgCrypto C-accelerated engine / PyCryptodome fallback)
 import speedups
@@ -168,6 +181,17 @@ if config.USER_SESSION_STRING:
         no_updates=True,
     )
 
+public_reader: Optional[Client] = None
+if config.PUBLIC_READER_SESSION_STRING:
+    public_reader = Client(
+        name="ff_public_reader",
+        api_id=config.API_ID,
+        api_hash=config.API_HASH,
+        session_string=config.PUBLIC_READER_SESSION_STRING,
+        no_updates=True,
+        sleep_threshold=0,
+    )
+
 
 def get_effective_max_upload_size() -> int:
     """Returns 4 GB if Premium user session is active, else 2 GB."""
@@ -230,7 +254,7 @@ async def upload_media_result(
 
     out_size = os.path.getsize(file_path)
     is_premium_active = bool(user_client and getattr(user_client, "is_connected", False))
-    effective_max = get_effective_max_upload_size()
+    effective_max = MAX_BOT_UPLOAD_SIZE if has_private_link_media(chat_id) else get_effective_max_upload_size()
 
     if out_size > effective_max:
         task_id = f"{chat_id}_{status_msg.id}" if status_msg else None
@@ -541,6 +565,16 @@ LINK_DOWNLOAD_RETENTION = 24 * 60 * 60
 LINK_DOWNLOAD_CLEANUP_INTERVAL = 5 * 60
 LINK_DOWNLOAD_DIR_PATTERN = re.compile(r"(\d+)_link_\d+(?:_[a-z0-9_]+)?")
 LINK_MEDIA_TASKS: dict[int, str] = {}
+TELEGRAM_LOGOUTS: set[int] = set()
+TELEGRAM_LOGIN_STATES: dict[int, dict] = {}
+TELEGRAM_LOGIN_LOCKS: dict[int, asyncio.Lock] = {}
+LOGIN_TIMEOUT = 5 * 60
+
+
+def has_private_link_media(chat_id: int) -> bool:
+    # A tool can combine multiple inputs, so keep all outputs in the user's chat
+    # while any private download is available to that user.
+    return any(owner == chat_id and proxy.private_source for (owner, _), proxy in LOCAL_MEDIA_STORE.items())
 
 
 def remove_local_media(chat_id: int, message_id: int):
@@ -626,12 +660,16 @@ HELP_TEXT = """
 • `/settings` - Configure media upload format (Audio/Video or File)
 • `/active_task` - Check your currently running task
 • `/cancel_task` - Cancel your currently running task
+• `/login` - Connect your Telegram account for private post links
+• `/cancel_login` - Stop an unfinished login
+• `/logout` - Disconnect your Telegram account from the bot
 
 💡 **How to use:**
 1. Send an **Audio** file (`.mp3`, `.m4a`, `.wav`, etc.) to open the **Audio Tools Menu**.
 2. Send a **Video** file (`.mp4`, `.mkv`, etc.) to open the **Video Tools Menu**.
 3. Send any **Document** to open the **File Tools Menu**.
 4. Send any **Photo** to set it as your custom thumbnail for all media!
+5. Send a **Telegram post link** to open its media menu. Choose **Upload Now** to send the original file.
 All menus operate directly inside a single message.
 """
 
@@ -649,9 +687,15 @@ async def get_fresh_media_message(client: Client, chat_id: int, message_id: int)
         return None
 
 
+def get_menu_media(message: Message):
+    reply = message.reply_to_message
+    reply_id = message.reply_to_message_id or (reply.id if reply else None)
+    return LOCAL_MEDIA_STORE.get((message.chat.id, reply_id)) or reply or message
+
+
 def build_audio_menu_text(message: Message) -> str:
     """Builds the main audio menu text using original message info if available."""
-    target = message.reply_to_message if message.reply_to_message else message
+    target = get_menu_media(message)
     media_type, info = detect_media(target)
 
     if media_type == "audio" and info:
@@ -680,7 +724,7 @@ def build_audio_menu_text(message: Message) -> str:
 
 def build_video_menu_text(message: Message) -> str:
     """Builds the main video menu text."""
-    target = message.reply_to_message if message.reply_to_message else message
+    target = get_menu_media(message)
     media_type, info = detect_media(target)
 
     if media_type == "video" and info:
@@ -694,7 +738,7 @@ def build_video_menu_text(message: Message) -> str:
         mime_type = info.get("mime_type", "video/mp4")
 
         limit_warn = ""
-        effective_max = get_effective_max_upload_size()
+        effective_max = MAX_BOT_UPLOAD_SIZE if has_private_link_media(message.chat.id) else get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
                 f"\n\nℹ️ **Note:** This file is larger than **{humanbytes(effective_max)}**! "
@@ -719,7 +763,7 @@ def build_video_menu_text(message: Message) -> str:
 
 def build_file_menu_text(message: Message) -> str:
     """Builds the main file menu text."""
-    target = message.reply_to_message if message.reply_to_message else message
+    target = get_menu_media(message)
     media_type, info = detect_media(target)
 
     if media_type == "file" and info:
@@ -729,7 +773,7 @@ def build_file_menu_text(message: Message) -> str:
         mime_type = info.get("mime_type", "Unknown")
 
         limit_warn = ""
-        effective_max = get_effective_max_upload_size()
+        effective_max = MAX_BOT_UPLOAD_SIZE if has_private_link_media(message.chat.id) else get_effective_max_upload_size()
         if file_size > effective_max:
             limit_warn = (
                 f"\n\nℹ️ **Note:** This file is larger than **{humanbytes(effective_max)}**! "
@@ -822,6 +866,190 @@ async def delete_thumbnail_handler(client: Client, message: Message):
             "ℹ️ **No Custom Thumbnail Found!**\n\n"
             "You do not have a custom thumbnail set."
         )
+
+
+@app.on_message(filters.command("login") & filters.private)
+async def telegram_login_handler(client: Client, message: Message):
+    user_id = message.from_user.id
+    lock = TELEGRAM_LOGIN_LOCKS.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        if user_id in TELEGRAM_LOGOUTS:
+            text = "Your Telegram account is disconnecting. Please try again shortly."
+        elif session_path(user_id).is_file():
+            text = "Your Telegram account is connected. Send a link to a post you can access."
+        elif user_id in TELEGRAM_LOGIN_STATES:
+            text = "Login is already in progress. Follow the current prompt or use /cancel_login."
+        elif user_id in USER_ACTIVE_TASKS:
+            text = "Wait for your active task to finish, then use /login again."
+        else:
+            prompt = await message.reply_text("Connecting to Telegram...", quote=True)
+            account = Client(
+                name=f"ff_media_chat_login_{user_id}",
+                api_id=config.API_ID, api_hash=config.API_HASH,
+                in_memory=True, no_updates=True, hide_password=True,
+                device_model="FF Media Bot Link Reader",
+            )
+            try:
+                await account.connect()
+                state = {"account": account, "prompt": prompt, "stage": "phone"}
+                TELEGRAM_LOGIN_STATES[user_id] = state
+                state["timeout_task"] = asyncio.create_task(expire_telegram_login(user_id, state))
+                await prompt.edit_text(
+                    "**Connect your Telegram account**\n\n"
+                    "Send your phone number with country code (example: `+1234567890`). "
+                    "I will delete your replies after reading them.\n\n"
+                    "Use /cancel_login to stop. Only continue if you trust the bot operator."
+                )
+                return
+            except (RPCError, OSError, ConnectionError) as error:
+                logger.warning("Telegram login setup failed (%s)", type(error).__name__)
+                if TELEGRAM_LOGIN_STATES.get(user_id, {}).get("account") is account:
+                    await close_telegram_login(user_id, state)
+                elif account.is_connected:
+                    await account.disconnect()
+                await prompt.edit_text("Could not start Telegram login. Please try /login again.")
+                return
+        await message.reply_text(text, quote=True)
+
+
+async def close_telegram_login(user_id: int, state: dict, *, revoke: bool | None = None):
+    if TELEGRAM_LOGIN_STATES.get(user_id) is state:
+        TELEGRAM_LOGIN_STATES.pop(user_id, None)
+    timeout_task = state.get("timeout_task")
+    if timeout_task and timeout_task is not asyncio.current_task():
+        timeout_task.cancel()
+    account = state["account"]
+    try:
+        if (state.get("authorized", False) if revoke is None else revoke) and account.is_connected:
+            await account.invoke(raw.functions.auth.LogOut())
+    except RPCError as error:
+        logger.warning("Could not revoke incomplete Telegram login (%s)", type(error).__name__)
+    finally:
+        if account.is_connected:
+            await account.disconnect()
+
+
+async def expire_telegram_login(user_id: int, state: dict):
+    try:
+        await asyncio.sleep(LOGIN_TIMEOUT)
+        async with TELEGRAM_LOGIN_LOCKS[user_id]:
+            if TELEGRAM_LOGIN_STATES.get(user_id) is state:
+                await close_telegram_login(user_id, state)
+                await state["prompt"].edit_text("Login expired. Use /login to start again.")
+    except asyncio.CancelledError:
+        pass
+    except (RPCError, OSError) as error:
+        logger.warning("Telegram login timeout cleanup failed (%s)", type(error).__name__)
+
+
+@app.on_message(filters.command("cancel_login") & filters.private)
+async def telegram_cancel_login_handler(client: Client, message: Message):
+    user_id = message.from_user.id
+    async with TELEGRAM_LOGIN_LOCKS.setdefault(user_id, asyncio.Lock()):
+        state = TELEGRAM_LOGIN_STATES.get(user_id)
+        if state:
+            await close_telegram_login(user_id, state)
+            await state["prompt"].edit_text("Login cancelled. Use /login to start again.")
+        else:
+            await message.reply_text("No login is in progress.", quote=True)
+
+
+async def handle_telegram_login_input(message: Message):
+    user_id = message.from_user.id
+    async with TELEGRAM_LOGIN_LOCKS.setdefault(user_id, asyncio.Lock()):
+        state = TELEGRAM_LOGIN_STATES.get(user_id)
+        if not state:
+            return
+        value = (message.text or "").strip()
+        try:
+            await message.delete()
+        except RPCError:
+            logger.warning("Could not delete Telegram login input for user %s", user_id)
+            await state["prompt"].edit_text(
+                "I could not delete your reply. Please delete it manually, then use /cancel_login."
+            )
+            return
+        account = state["account"]
+        prompt = state["prompt"]
+        try:
+            if state["stage"] == "phone":
+                if not re.fullmatch(r"\+?[1-9]\d{6,14}", value):
+                    await prompt.edit_text("Enter a valid phone number with country code, such as `+1234567890`. Use /cancel_login to stop.")
+                    return
+                sent = await account.send_code(value)
+                state["phone"] = value
+                state["code_hash"] = sent.phone_code_hash
+                state["stage"] = "code"
+                await prompt.edit_text("Enter the Telegram confirmation code with spaces between digits, for example `1 2 3 4 5`. Your reply will be deleted. Use /cancel_login to stop.")
+                return
+            if state["stage"] == "code":
+                if not re.fullmatch(r"[0-9](?:[ \t]+[0-9]){2,7}", value):
+                    await prompt.edit_text("Enter the code with spaces between digits, for example `1 2 3 4 5`. Use /cancel_login to stop.")
+                    return
+                try:
+                    code = re.sub(r"[ \t]+", "", value)
+                    me = await account.sign_in(state["phone"], state["code_hash"], code)
+                except SessionPasswordNeeded:
+                    state["stage"] = "password"
+                    await prompt.edit_text("Enter your Telegram Two-Step Verification password. Your reply will be deleted. Use /cancel_login to stop.")
+                    return
+            else:
+                me = await account.check_password(value)
+            state["authorized"] = bool(getattr(me, "id", None))
+            if not getattr(me, "id", None) or getattr(me, "is_bot", False):
+                await close_telegram_login(user_id, state, revoke=True)
+                await prompt.edit_text("Only an existing personal Telegram account can be connected. Use /login to try again.")
+                return
+            if me.id != user_id:
+                await close_telegram_login(user_id, state, revoke=True)
+                await prompt.edit_text("That account does not match the account chatting with this bot. Use /login with the correct account.")
+                return
+            await save_account_session(account, user_id)
+            await close_telegram_login(user_id, state, revoke=False)
+            await prompt.edit_text("Telegram account connected. Send a post link to continue.")
+        except FileExistsError:
+            await close_telegram_login(user_id, state, revoke=True)
+            await prompt.edit_text("An account is already connected. Use /logout before connecting again.")
+        except RPCError as error:
+            logger.warning("Telegram login input failed (%s)", type(error).__name__)
+            await prompt.edit_text(f"Telegram rejected this input ({type(error).__name__}). Try again or use /cancel_login.")
+        except (OSError, ConnectionError) as error:
+            logger.warning("Telegram login failed (%s)", type(error).__name__)
+            await close_telegram_login(user_id, state)
+            await prompt.edit_text("Could not save the login. Use /login to try again.")
+
+
+@app.on_message(filters.command("logout") & filters.private)
+async def telegram_logout_handler(client: Client, message: Message):
+    user_id = message.from_user.id
+    if user_id in TELEGRAM_LOGIN_STATES:
+        await telegram_cancel_login_handler(client, message)
+    if user_id in USER_ACTIVE_TASKS or user_id in TELEGRAM_LOGOUTS:
+        await message.reply_text("Wait for your active task to finish, then use /logout again.", quote=True)
+        return
+
+    TELEGRAM_LOGOUTS.add(user_id)
+    try:
+        private_downloads = [
+            key for key, proxy in LOCAL_MEDIA_STORE.items() if key[0] == message.chat.id and proxy.private_source
+        ]
+        if private_downloads:
+            discard_user_state(user_id)
+            for key in private_downloads:
+                remove_local_media(*key)
+        if not session_path(user_id).is_file():
+            text = "No Telegram account is connected."
+        else:
+            await revoke_account(user_id)
+            text = "Your Telegram account was disconnected."
+    except TelegramLinkError as error:
+        text = str(error)
+    except (OSError, RPCError, ConnectionError) as error:
+        logger.warning("Telegram logout failed (%s)", type(error).__name__)
+        text = "Telegram logout could not be completed. Try /logout again."
+    finally:
+        TELEGRAM_LOGOUTS.discard(user_id)
+    await message.reply_text(text, quote=True)
 
 
 @app.on_message(filters.command("settings") & filters.private)
@@ -4198,17 +4426,19 @@ async def callback_handler(client: Client, query: CallbackQuery):
         return
 
     elif data == "file_as_video":
+        is_local = getattr(get_menu_media(query.message), "local_file_path", None) is not None
         await query.message.edit_text(
             text=build_video_menu_text(query.message),
-            reply_markup=get_video_keyboard(),
+            reply_markup=get_video_keyboard(is_local=is_local),
         )
         await query.answer()
         return
 
     elif data == "file_as_audio":
+        is_local = getattr(get_menu_media(query.message), "local_file_path", None) is not None
         await query.message.edit_text(
             text=build_audio_menu_text(query.message),
-            reply_markup=get_audio_keyboard(),
+            reply_markup=get_audio_keyboard(is_local=is_local),
         )
         await query.answer()
         return
@@ -4235,6 +4465,17 @@ async def callback_handler(client: Client, query: CallbackQuery):
             await query.answer("❌ Downloaded file has expired or been removed. Send the link again.", show_alert=True)
             return
 
+        if proxy.telegram_source:
+            limit = MAX_BOT_UPLOAD_SIZE
+            if config.DUMP_CHANNEL_ID and not has_private_link_media(chat_id):
+                limit = get_effective_max_upload_size()
+            if os.path.getsize(proxy.local_file_path) > limit:
+                await query.answer(
+                    f"The original file exceeds the {humanbytes(limit)} limit for Upload Now.",
+                    show_alert=True,
+                )
+                return
+
         user_id = user.id if user else 0
         task_id = f"{chat_id}_{query.message.id}"
         CANCELLED_TASKS.discard(task_id)
@@ -4255,7 +4496,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
             )
             duration = int(get_media_duration(file_path) or 0) if media_type in ("audio", "video") else 0
             width, height = get_video_dimensions(file_path) if media_type == "video" else (0, 0)
-            custom_thumb = get_user_thumbnail(user_id)
+            custom_thumb = None if proxy.telegram_source else get_user_thumbnail(user_id)
 
             uploader = get_upload_client(out_size, client)
             tracker_up = ProgressTracker(
@@ -4317,13 +4558,56 @@ async def callback_handler(client: Client, query: CallbackQuery):
     await query.answer()
 
 
-async def handle_link_download(client: Client, message: Message, url: str):
+async def download_telegram_media(reader: Client, source: Message, temp_dir: str, status_msg: Message, task_id: str):
+    media_type, info = detect_media(source)
+    if source.photo:
+        media_type, info = "file", {"file_name": f"photo_{source.photo.file_unique_id}.jpg"}
+    if not info:
+        raise TelegramLinkError("This post has no supported video, audio, photo or file.")
+    if task_id in CANCELLED_TASKS:
+        raise StopTransmission
+    downloaded = await reader.download_media(
+        source,
+        file_name=os.path.join(temp_dir, safe_download_name(info["file_name"])),
+        progress=ProgressTracker(
+            reader, status_msg, task_id, action_name="📥 **Downloading Telegram Media...**",
+            interval=8.0, is_upload=False,
+        ),
+    )
+    return downloaded, media_type
+
+
+async def download_telegram_link(
+    client: Client, post: TelegramPost, user_id: int, temp_dir: str, status_msg: Message, task_id: str,
+):
+    if isinstance(post.peer, str):
+        for reader in (client, public_reader):
+            if reader is None or not reader.is_connected:
+                continue
+            source = await get_telegram_post(reader, post)
+            if source:
+                saved, media_type = await download_telegram_media(reader, source, temp_dir, status_msg, task_id)
+                return saved, media_type, False
+        if not session_path(user_id).is_file():
+            raise TelegramLinkError("The bot cannot open this post. Check the link or use /login and try again.")
+
+    if task_id in CANCELLED_TASKS:
+        raise StopTransmission
+    async with linked_account(user_id) as reader:
+        source = await get_telegram_post(reader, post)
+        if source is None:
+            raise TelegramLinkError("Your account cannot open this post. Check the link and your access in Telegram.")
+        saved, media_type = await download_telegram_media(reader, source, temp_dir, status_msg, task_id)
+        return saved, media_type, True
+
+
+async def handle_link_download(client: Client, message: Message, url: str, *, telegram: bool = False):
     """Download link media locally and open its management menu."""
     user = message.from_user
     user_id = user.id if user else 0
     chat_id = message.chat.id
 
-    if user_id in USER_ACTIVE_TASKS:
+    if user_id in USER_ACTIVE_TASKS or user_id in TELEGRAM_LOGOUTS:
         await message.reply_text(
             "⚠️ **You already have an active task running!**\n"
             "Please wait for it to finish or cancel it first.",
@@ -4361,12 +4645,20 @@ async def handle_link_download(client: Client, message: Message, url: str):
 
         os.makedirs(DOWNLOADS_DIR, exist_ok=True)
         temp_dir = tempfile.mkdtemp(prefix=f"{user_id}_link_{message.id}_", dir=DOWNLOADS_DIR)
-        downloaded_path, err_msg = await download_from_link(
-            url=url,
-            output_dir=temp_dir,
-            status_message=status_msg,
-            task_id=task_id,
-        )
+        private_source = False
+        if telegram:
+            post = parse_telegram_post(url)
+            downloaded_path, media_type, private_source = await download_telegram_link(
+                client, post, user_id, temp_dir, status_msg, task_id,
+            )
+            err_msg = None
+        else:
+            downloaded_path, err_msg = await download_from_link(
+                url=url,
+                output_dir=temp_dir,
+                status_message=status_msg,
+                task_id=task_id,
+            )
 
         if task_id in CANCELLED_TASKS or err_msg == "CANCELLED":
             raise StopTransmission
@@ -4378,13 +4670,16 @@ async def handle_link_download(client: Client, message: Message, url: str):
             )
             return
 
-        media_type = classify_downloaded_file(downloaded_path)
+        if not telegram:
+            media_type = classify_downloaded_file(downloaded_path)
         create_local_media_proxy(
             chat_id=chat_id,
             msg_id=message.id,
             file_path=downloaded_path,
             temp_dir=temp_dir,
             media_type=media_type,
+            telegram_source=telegram,
+            private_source=private_source,
         )
         os.utime(temp_dir, None)
         if media_type == "audio":
@@ -4404,6 +4699,8 @@ async def handle_link_download(client: Client, message: Message, url: str):
             )
         if task_id in CANCELLED_TASKS:
             raise StopTransmission
+        if telegram:
+            discard_user_state(user_id)
         keep_temp_dir = True
 
     except StopTransmission:
@@ -4416,11 +4713,21 @@ async def handle_link_download(client: Client, message: Message, url: str):
                 )
             except Exception:
                 pass
+    except TelegramLinkError as error:
+        if status_msg:
+            await status_msg.edit_text(str(error), reply_markup=close_kb)
+    except FloodWait as error:
+        if status_msg:
+            await status_msg.edit_text(
+                f"Telegram is limiting requests. Try again in {error.value} seconds.",
+                reply_markup=close_kb,
+            )
     except Exception as e:
         logger.error(f"Error in handle_link_download: {e}", exc_info=True)
         if status_msg:
             try:
                 await status_msg.edit_text(
+                    "❌ **Could not download this Telegram post.**" if telegram else
                     f"❌ **Link Processing Error:** `{str(e)[:400]}`",
                     reply_markup=close_kb,
                 )
@@ -4437,7 +4744,9 @@ async def handle_link_download(client: Client, message: Message, url: str):
         CANCELLED_TASKS.discard(task_id)
 
 
-@app.on_message(filters.text & filters.private & ~filters.command(["start", "help", "about", "showthumb", "delthumb", "settings", "active_task", "cancel_task"]))
+@app.on_message(filters.text & filters.private & ~filters.command([
+    "start", "help", "about", "showthumb", "delthumb", "settings", "active_task", "cancel_task", "login", "logout", "cancel_login",
+]))
 async def text_input_handler(client: Client, message: Message):
     """
     Handles user text inputs when waiting for audio rename, trimming intervals, or custom FFmpeg commands.
@@ -4446,8 +4755,16 @@ async def text_input_handler(client: Client, message: Message):
     """
     user = message.from_user
     user_id = user.id if user else 0
+    if user_id in TELEGRAM_LOGIN_STATES:
+        await handle_telegram_login_input(message)
+        return
+    raw_text = message.text or ""
+    telegram_url = TELEGRAM_URL.search(raw_text)
+    if telegram_url:
+        await handle_link_download(client, message, telegram_url[0], telegram=True)
+        return
     if user_id not in USER_STATES:
-        url = extract_supported_url(message.text or "")
+        url = extract_supported_url(raw_text)
         if url:
             await handle_link_download(client, message, url)
         return
@@ -5544,6 +5861,12 @@ async def run_bot():
     prune_link_downloads()
     await app.start()
     logger.info("✅ FF Media Bot is active and listening for messages! (Press Ctrl+C to stop)")
+    if public_reader:
+        try:
+            await public_reader.start()
+            logger.info("Telegram public post reader connected.")
+        except Exception as error:
+            logger.warning("Telegram public post reader failed to start (%s).", type(error).__name__)
     if user_client:
         try:
             await user_client.start()
@@ -5573,6 +5896,16 @@ async def run_bot():
         pass
     finally:
         logger.info("Stopping bot session...")
+        for user_id, state in list(TELEGRAM_LOGIN_STATES.items()):
+            try:
+                await close_telegram_login(user_id, state)
+            except (RPCError, OSError, ConnectionError) as error:
+                logger.warning("Could not close pending login (%s)", type(error).__name__)
+        if public_reader and public_reader.is_connected:
+            try:
+                await public_reader.stop()
+            except Exception:
+                pass
         if user_client and getattr(user_client, "is_connected", False):
             try:
                 await user_client.stop()

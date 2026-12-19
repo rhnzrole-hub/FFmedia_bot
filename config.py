@@ -8,6 +8,7 @@ API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 USER_SESSION_STRING = os.getenv("USER_SESSION_STRING", "").strip()
+PUBLIC_READER_SESSION_STRING = os.getenv("PUBLIC_READER_SESSION_STRING", "").strip()
 DUMP_CHANNEL_ID = os.getenv("DUMP_CHANNEL_ID", "").strip()
 if DUMP_CHANNEL_ID:
     try:
